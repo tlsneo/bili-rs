@@ -3,6 +3,9 @@
 target/
 **/*.rs.bk
 
+# Local conversation data when BILI_SESSIONS_DIR points inside the checkout.
+redb-sessions/
+
 # Tokenizer vocabularies are fetched, not committed (6 MB each, model-owned).
 /assets/tokenizer.json
 /assets/tokenizers/
