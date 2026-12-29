@@ -1106,11 +1106,31 @@ impl Store {
     ) -> Result<Prepared, String> {
         let mut guard = self.begin(key, context_limit).await?;
         let entry = guard.as_mut().unwrap();
-        entry.history.replace = true;
+        // A wire resend has no trusted cursor: check the complete prefix before
+        // reusing an active window. An edit goes through full reconciliation.
+        let prefix = entry.history.rows.len();
+        let verified = prefix != 0
+            && !entry.history.reset
+            && messages.len() >= prefix
+            && entry
+                .history
+                .rows
+                .iter()
+                .zip(messages)
+                .all(|(row, message)| row == &crate::message_record::MessageRecord::new(message));
+        let active;
+        let input = if verified {
+            active = entry.extend_active(&messages[prefix..]);
+            &active[..]
+        } else {
+            entry.invalidate_edited_blocks(messages);
+            entry.history.replace = true;
+            messages
+        };
         let prepared = self.project(
             key,
             entry,
-            messages,
+            input,
             raw_input_estimate,
             fixed_overhead_estimate,
             model,
@@ -1213,12 +1233,17 @@ impl Store {
             entry.metrics.nudge_ignored += 1;
             entry.nudge_ignored_counted = true;
         }
-        let turn = entry.session.process_turn(TurnInput {
+        let input = TurnInput {
             messages: &view,
             token_count: projection_after,
             render: RenderStrategy::TextOnly,
             now,
-        });
+        };
+        let turn = if entry.history.replace {
+            entry.session.process_turn(input)
+        } else {
+            entry.session.process_active_turn(input)
+        };
         // Resolve stable refs only after process_turn has allocated them;
         // the artifact metadata then gains source_ref without changing its
         // content-addressed artifact id or the original body.
@@ -5765,6 +5790,28 @@ mod tests {
         crate::anthropic::to_core(&body)
             .expect("valid test fixture")
             .messages
+    }
+
+    #[tokio::test]
+    async fn verified_resend_keeps_a_fold_until_a_covered_message_changes() {
+        let (store, dir) = archive_test_store().await;
+        let mut messages = six_long_messages();
+        store.prepare("s", 200_000, &messages, 30_000, None).await;
+        let args = json!({"ranges": [{"start": "m00002", "end": "m00003", "summary": P3_SUMMARY}]});
+        assert_eq!(
+            store.tool("s", 200_000, "compress", &args).await.1,
+            Some("applied")
+        );
+        messages.push(Message::text("new", Role::User, "continue"));
+        let projected = store.prepare("s", 200_000, &messages, 30_010, None).await;
+        assert_eq!(projected.messages.len(), messages.len() - 1);
+        assert!(projected.messages[1].summary_of_block.is_some());
+        messages[1] = Message::text("edited", Role::Assistant, "revised result");
+        let edited = store.prepare("s", 200_000, &messages, 29_000, None).await;
+        assert_eq!(edited.messages.len(), messages.len());
+        assert!(edited.messages.iter().all(|m| m.summary_of_block.is_none()));
+        drop(store);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[tokio::test]

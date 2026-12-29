@@ -38,6 +38,7 @@ fn flags(b: &Block) -> Flags {
 #[derive(Default)]
 pub(super) struct History {
     pub replace: bool,
+    append_from: Option<usize>,
     pub rows: Vec<MessageRecord>,
     cursor: u32,
     blocks: Vec<Flags>,
@@ -123,10 +124,46 @@ impl History {
 }
 
 impl Entry {
+    pub(super) fn extend_active(&mut self, delta: &[Message]) -> Vec<Message> {
+        let mut active = std::mem::take(&mut self.last_messages);
+        self.history.append_from = Some(active.len());
+        active.extend_from_slice(delta);
+        active
+    }
+
+    pub(super) fn invalidate_edited_blocks(&mut self, messages: &[Message]) {
+        if self.session.state().active_blocks().next().is_none() || self.history.rows.is_empty() {
+            return;
+        }
+        let changed: HashSet<_> = self
+            .history
+            .rows
+            .iter()
+            .enumerate()
+            .filter(|(i, row)| {
+                messages
+                    .get(*i)
+                    .is_none_or(|message| MessageRecord::new(message) != **row)
+            })
+            .map(|(_, row)| row.message.id.base())
+            .collect();
+        let state = self.session.state_mut();
+        for block in state.blocks.iter_mut().filter(|b| b.active) {
+            if block.effective.iter().any(|id| changed.contains(id.base())) {
+                block.active = false;
+            }
+        }
+        state
+            .content_index
+            .retain(|_, id| !changed.contains(id.base()));
+    }
+
     pub(super) fn change(&mut self, key: &str, meta: &SnapshotMeta) -> Result<Change> {
         let replace = std::mem::take(&mut self.history.replace);
         if replace {
             self.history.messages(&self.last_messages, false)?;
+        } else if let Some(start) = self.history.append_from.take() {
+            self.history.messages(&self.last_messages[start..], true)?;
         }
         let state = self.session.state();
         let changed = self.history.kernel(state)?;
