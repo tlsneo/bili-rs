@@ -178,7 +178,7 @@ pub fn summary_message_id(block: &crate::ids::BlockId) -> String {
 pub const SUMMARY_ID_PREFIX: &str = "acp_summary_";
 
 /// Render a block as the message that stands in for the span it covers.
-fn summary_message(block: &crate::state::Block) -> Message {
+pub fn summary_message(block: &crate::state::Block) -> Message {
     let body = block.summary.trim();
     let topic_line = match block.topic.as_deref() {
         Some(topic) if !topic.is_empty() => format!("{SUMMARY_HEADER} — {topic}"),

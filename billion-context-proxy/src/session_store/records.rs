@@ -161,13 +161,14 @@ impl Entry {
     pub(super) fn compact(&mut self, db: &dyn Storage) -> Result<()> {
         if self.history.rows.len() == self.last_messages.len() {
             if self.session.state().active_blocks().next().is_some() {
-                let mut active = self.active_positions().into_iter().peekable();
-                let mut i = 0;
-                self.last_messages.retain(|_| {
-                    let keep = active.next_if_eq(&i).is_some();
-                    i += 1;
-                    keep
-                });
+                let mut visible = Vec::new();
+                for (i, block) in self.active_positions() {
+                    visible.push(match block {
+                        Some(id) => self.anchor(i, id),
+                        None => self.last_messages[i].clone(),
+                    });
+                }
+                self.last_messages = visible;
             }
             Ok(())
         } else {
@@ -264,7 +265,7 @@ impl Store {
 impl Entry {
     // Keep the opening user and one anchor per block in transcript order. The
     // kernel replaces each anchor with the same carrier as on a full resend.
-    fn active_positions(&self) -> Vec<usize> {
+    fn active_positions(&self) -> Vec<(usize, Option<BlockId>)> {
         let mut owners = HashMap::new();
         for b in self.session.state().active_blocks() {
             for id in &b.effective {
@@ -282,22 +283,39 @@ impl Entry {
             .iter()
             .enumerate()
             .filter_map(|(i, r)| {
-                (Some(i) == first
-                    || owners
-                        .get(r.message.id.base())
-                        .is_none_or(|id| seen.insert(*id)))
-                .then_some(i)
+                let owner = owners
+                    .get(r.message.id.base())
+                    .copied()
+                    .filter(|_| Some(i) != first);
+                owner.is_none_or(|id| seen.insert(id)).then_some((i, owner))
             })
             .collect()
+    }
+
+    // SyncBlocks needs an original id; the budget must charge the carrier, not its original.
+    fn anchor(&self, position: usize, id: BlockId) -> Message {
+        let mut message =
+            billion_context::pipeline::nodes::summary_message(self.session.block(id).unwrap());
+        message.id = self.history.rows[position].message.id.clone();
+        message
     }
 
     pub(super) fn load_active(&mut self, db: &dyn Storage) -> Result<()> {
         let positions = self.active_positions();
         let mut messages = Vec::with_capacity(positions.len());
         for chunk in positions.chunks(256) {
-            let hashes: Vec<_> = chunk.iter().map(|&i| self.history.rows[i].hash).collect();
-            for (&i, bytes) in chunk.iter().zip(db.blobs(&hashes)?) {
-                messages.push(self.history.rows[i].decode(&bytes)?);
+            let hashes: Vec<_> = chunk
+                .iter()
+                .filter(|(_, id)| id.is_none())
+                .map(|&(i, _)| self.history.rows[i].hash)
+                .collect();
+            let mut blobs = db.blobs(&hashes)?.into_iter();
+            for &(i, block) in chunk {
+                messages.push(match block {
+                    Some(id) => self.anchor(i, id),
+                    None => self.history.rows[i]
+                        .decode(&blobs.next().ok_or("missing active payload")?)?,
+                });
             }
         }
         self.last_messages = messages;
