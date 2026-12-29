@@ -1,0 +1,136 @@
+import { createHash, randomUUID } from "node:crypto";
+import type { ContextEvent, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import type { Client } from "./client.ts";
+
+type Messages = ContextEvent["messages"];
+type Message = Messages[number];
+type Cursor = { turn: number; parent: string };
+type Patch = { id: string; tag?: string; text?: string };
+type View = { cursor: Cursor; view: Patch[]; nudge?: string };
+type Checkpoint = {
+  session: string;
+  leaf: string;
+  count: number;
+  cursor: Cursor;
+};
+
+// Follow only the entries added since the last ACK. A branch change, context
+// edit or native compaction means the old prefix is no longer authoritative.
+function appendedFrom(ctx: ExtensionContext, messages: Messages, previous?: Checkpoint) {
+  const manager = ctx.sessionManager;
+  if (!previous || previous.session !== manager.getSessionId()) return 0;
+  let leaf = manager.getLeafId();
+  let index = messages.length;
+  while (leaf !== previous.leaf) {
+    const entry = leaf && manager.getEntry(leaf);
+    if (!entry || entry.type === "context_edit" || entry.type === "compaction" || entry.type === "branch_summary") return 0;
+    if (entry.type === "message" && entry.message.role !== "system") {
+      const m = messages[--index];
+      if (!m || m.role !== entry.message.role || m.timestamp !== entry.message.timestamp) return 0;
+    } else if (entry.type === "custom_message") {
+      if (messages[--index]?.role !== "custom") return 0;
+    }
+    leaf = entry.parentId;
+  }
+  return index === previous.count ? index : 0;
+}
+
+// IDs address Pi's untouched context, not the already-folded model view. An
+// edit at the same position must not inherit a reference to different text.
+function encode(m: Message, index: number) {
+  if (m.role === "system" || (m.role === "bashExecution" && m.excludeFromContext)) return [];
+  const role = m.role === "assistant" ? "Assistant" : m.role === "toolResult" ? "Tool" : "User";
+  const record = (content: object, part = 0, media = false) => {
+    const hash = createHash("sha256").update(JSON.stringify([m.timestamp, role, content])).digest("hex").slice(0, 24);
+    return { id: `${index}:${part}:${hash}`, role, content, thinking_tokens: 0, unrecoverable_payload: media };
+  };
+  if (m.role === "assistant") {
+    return m.content.map((block, part) => {
+      switch (block.type) {
+        case "thinking": return record({ Reasoning: block.thinking }, part);
+        case "text": return record({ Text: block.text }, part);
+        case "toolCall": return record({ ToolCall: {
+          name: block.name, call_id: block.id, arguments: JSON.stringify(block.arguments),
+        } }, part);
+      }
+    });
+  }
+  if (m.role === "bashExecution") return [record({ Text: `$ ${m.command}\n${m.output}` })];
+  if (m.role === "branchSummary" || m.role === "compactionSummary") return [record({ Text: m.summary })];
+  if (typeof m.content === "string") return [record({ Text: m.content })];
+  const media = m.content.some(b => b.type === "image");
+  const text = m.content.map(b => b.type === "text" ? b.text :
+    `[image ${b.mimeType} ${createHash("sha256").update(b.data).digest("hex").slice(0, 24)}]`).join("\n");
+  const content = m.role === "toolResult"
+    ? { ToolResult: { name: m.toolName, call_id: m.toolCallId, content: text } }
+    : { Text: text };
+  return [record(content, 0, media)];
+}
+
+function apply(messages: Messages, reply: View): Messages {
+  const result: Messages = [];
+  let assistantIndex = -1;
+  for (const { id, tag = "", text } of reply.view) {
+    if (id.startsWith("acp_summary_")) {
+      result.push({ role: "user", content: `[${id.slice(12)}] ${text}`, timestamp: 0 });
+      continue;
+    }
+    const [index, part] = id.split(":", 2).map(Number);
+    const m = messages[index];
+    if (!m) throw new Error(`Unknown Pi message ${id}`);
+    if (m.role === "assistant") {
+      const block = m.content[part];
+      if (!block) throw new Error(`Unknown assistant block ${id}`);
+      if (assistantIndex !== index || result.at(-1)?.role !== "assistant") {
+        result.push({ ...m, content: [] });
+        assistantIndex = index;
+      }
+      const last = result.at(-1);
+      if (last?.role === "assistant") {
+        last.content.push(block.type === "text" ? { ...block, text: tag + (text ?? block.text) } : block);
+      }
+    } else if (m.role === "branchSummary" || m.role === "compactionSummary") {
+      result.push({ ...m, summary: tag + (text ?? m.summary) });
+    } else if (m.role === "bashExecution") {
+      if (text !== undefined) result.push({ role: "user", content: tag + text, timestamp: m.timestamp });
+      else result.push({ ...m, output: tag + m.output });
+    } else if (m.role !== "system") {
+      if (typeof m.content === "string") {
+        if (m.role !== "toolResult") result.push({ ...m, content: tag + (text ?? m.content) });
+      } else {
+        const content = text === undefined ? m.content.slice() : [
+          { type: "text" as const, text }, ...m.content.filter(b => b.type === "image"),
+        ];
+        const first = content[0];
+        if (first?.type === "text") content[0] = { ...first, text: tag + first.text };
+        else if (tag) content.unshift({ type: "text", text: tag });
+        result.push({ ...m, content });
+      }
+    }
+  }
+  if (reply.nudge) result.push({ role: "user", content: reply.nudge, timestamp: 0 });
+  return result;
+}
+
+export function projection(client: Client) {
+  let previous: Checkpoint | undefined;
+  return async (ctx: ExtensionContext, messages: Messages) => {
+    const session = ctx.sessionManager.getSessionId();
+    const leaf = ctx.sessionManager.getLeafId();
+    const start = appendedFrom(ctx, messages, previous);
+    const sync = (offset: number) => client.call<View | { resync: true }>("turn", {
+      conversationId: session,
+      operationId: randomUUID(),
+      model: ctx.model?.id ?? "unknown",
+      contextLimit: ctx.model?.contextWindow || 200_000,
+      cursor: offset ? previous?.cursor : undefined,
+      messages: messages.slice(offset).flatMap((m, i) => encode(m, offset + i)),
+    });
+    let reply = await sync(start);
+    if ("resync" in reply && start) reply = await sync(0);
+    if ("resync" in reply) throw new Error("Rust engine could not reconcile Pi history");
+    const view = apply(messages, reply);
+    previous = leaf ? { session, leaf, count: messages.length, cursor: reply.cursor } : undefined;
+    return view;
+  };
+}
