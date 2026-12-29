@@ -1,5 +1,12 @@
 # Changelog
 
+## Pi extension and proxy 0.2.0
+
+- Bundle the Pi extension and its Rust engine for macOS ARM64, Linux x86_64 and Linux ARM64. Install the extracted directory with `pi install ./bili-rs-pi`.
+- Share a local engine across Pi sessions, sync incremental turns and keep the original Pi history intact. Use `/acp` for session status.
+- Store session data in redb. Previous databases are not imported or deleted.
+- Publish archives and SHA-256 checksums to GitHub Releases instead of publishing crates. Library versions are unchanged.
+
 ## 0.7.0 — 2026-11-28
 
 ### Added

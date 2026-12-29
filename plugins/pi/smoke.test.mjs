@@ -4,7 +4,7 @@ import { execFile, spawn } from "node:child_process";
 import { once } from "node:events";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
-import { resolve } from "node:path";
+import { executable } from "./client.ts";
 import test from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { promisify } from "node:util";
@@ -16,10 +16,10 @@ test("Pi folds and unfolds the model view without editing its session", async t 
   const env = {
     PATH: process.env.PATH, HOME: cwd, PI_CODING_AGENT_DIR: agent, PI_OFFLINE: "1",
     XDG_DATA_HOME: cwd, XDG_CONFIG_HOME: cwd, XDG_STATE_HOME: cwd,
-    BILI_RS_BIN: process.env.BILI_RS_BIN || resolve(import.meta.dirname, "../../target/release/billion-context-proxy"),
   };
-  assert.ok(existsSync(env.BILI_RS_BIN), "build billion-context-proxy --release first");
-  const engine = spawn(env.BILI_RS_BIN, ["pi"], { cwd, env, stdio: "inherit" });
+  const binary = executable();
+  assert.ok(existsSync(binary), "build billion-context-proxy --release first");
+  const engine = spawn(binary, ["pi"], { cwd, env, stdio: "inherit" });
   t.after(async () => {
     const exited = once(engine, "exit");
     if (engine.kill()) await exited;
@@ -51,7 +51,7 @@ test("Pi folds and unfolds the model view without editing its session", async t 
   server.listen(0, "127.0.0.1");
   t.after(() => server.close());
   await once(server, "listening");
-  writeFileSync(`${agent}/settings.json`, JSON.stringify({ packages: [import.meta.dirname] }));
+  await promisify(execFile)("pi", ["install", import.meta.dirname], { cwd, env });
   writeFileSync(`${agent}/models.json`, JSON.stringify({ providers: { local: {
     baseUrl: `http://127.0.0.1:${server.address().port}/v1`, api: "openai-completions",
     apiKey: "local", models: [{ id: "mock", contextWindow: 200000 }],

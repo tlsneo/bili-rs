@@ -22,7 +22,7 @@ The default build has **zero dependencies** (`serde` and the real tokenizer are 
 
 > Want a shorter introduction? See [`billion-context/README.md`](billion-context/README.md) — that is what crates.io shows.
 >
-> Releasing is automated through crates.io Trusted Publishing (OIDC, no stored API token): see [`RELEASING.md`](RELEASING.md).
+> For Pi, download the [prebuilt extension and engine](https://github.com/tlsneo/bili-rs/releases), extract the archive and run `pi install ./bili-rs-pi`. No Rust toolchain required. See [release instructions](RELEASING.md).
 
 ---
 

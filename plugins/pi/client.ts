@@ -6,9 +6,13 @@ import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 
-function executable() {
-  const local = fileURLToPath(new URL("../../target/release/billion-context-proxy", import.meta.url));
-  return process.env.BILI_RS_BIN || (existsSync(local) ? local : "billion-context-proxy");
+export function executable() {
+  if (process.env.BILI_RS_BIN) return process.env.BILI_RS_BIN;
+  for (const dir of ["./bin/", "../../target/release/"]) {
+    const path = fileURLToPath(new URL(`${dir}billion-context-proxy`, import.meta.url));
+    if (existsSync(path)) return path;
+  }
+  return "billion-context-proxy";
 }
 
 // Only replay transport failures. A refusal from the engine is a real response.

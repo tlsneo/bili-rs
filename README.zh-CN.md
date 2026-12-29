@@ -24,7 +24,7 @@ plugins/pi/                    单独安装的 Pi 扩展，通过 Unix Domain So
 
 > 英文简介见 [`billion-context/README.md`](billion-context/README.md) —— crates.io 上展示的就是它。
 >
-> 发布已自动化，走 crates.io Trusted Publishing（OIDC，不保存 API token）：见 [`RELEASING.md`](RELEASING.md)。
+> Pi 用户从 [GitHub Releases](https://github.com/tlsneo/bili-rs/releases) 下载内置 Rust 引擎的安装包，解压后执行 `pi install ./bili-rs-pi`，无需安装 Rust。[发布流程](RELEASING.md)。
 
 ---
 

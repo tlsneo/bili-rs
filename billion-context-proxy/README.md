@@ -12,19 +12,13 @@ Messages 的请求接入同一 workspace 的 `billion-context` 内核，按折�
 | --- | --- | --- |
 | `0.1.216` | npm 包 `billion-context`（TypeScript 项目） | 上游 Node 端发行版本，与 Rust 侧无关 |
 | `0.7.0` | 本仓库 `[workspace.package]`，由 `billion-context` 等 crate 继承 | Rust 移植的 workspace 版本 |
-| `0.1.0` | `[package] billion-context-proxy` | 本 crate 的首个 crates.io 版本 |
-
-`billion-context-proxy 0.1.0` 不跟随 workspace 版本走：它是宿主二进制，按自己的
-节奏发布，但每次发版都会把对 `billion-context` / `billion-context-tool` 的依赖要求
-钉到当时已发布的那一版。
+| `0.2.0` | `billion-context-proxy` 和 `bili-rs-pi` | 宿主和 Pi 扩展一起发布，独立于 Rust 库版本 |
 
 ## 安装
 
-```bash
-cargo install billion-context-proxy
-```
+Pi 用户请使用[内置引擎的安装包](../plugins/pi/README.md)。本仓库不再自动发布到 crates.io。
 
-从源码仓库安装：
+只需要独立代理时，从本仓库源码安装：
 
 ```bash
 cargo install --path billion-context-proxy
