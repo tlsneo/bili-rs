@@ -31,13 +31,22 @@ async fn folded(store: &Store, key: &str, n: u32, bytes: usize) -> Vec<Message> 
         ));
     }
     let estimate = n * (bytes as u32 / 4) + 6164;
+    let start = Instant::now();
     store.prepare(key, LIMIT, &messages, estimate, None).await;
+    let created = start.elapsed();
     let args = json!({"ranges":[{
         "start":"m00002", "end":format!("m{:05}",n+1),
         "summary":"Folded the historical test results; retain the recent plan and verify the remaining deployment constraints in the next turn."
     }]});
+    let start = Instant::now();
     let (text, outcome, _) = store.tool(key, LIMIT, "compress", &args).await;
     assert_eq!(outcome, Some("applied"), "{text}");
+    if key == "cold" {
+        eprintln!(
+            "{n} x {bytes} B, prepare={created:?}, fold={:?}",
+            start.elapsed()
+        );
+    }
     messages
 }
 
@@ -89,6 +98,48 @@ async fn fixed_window() {
     }
 }
 
+#[tokio::test]
+#[ignore = "release benchmark"]
+async fn cold_restart() {
+    let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+    let store = Store::with_dir(dir.clone()).await;
+    let history = folded(&store, "cold", 100_000, 128).await;
+    drop(store);
+    let start = Instant::now();
+    let store = Store::with_dir(dir.clone()).await;
+    let startup = start.elapsed();
+    let delta = [Message::text("new", Role::User, "continue")];
+    let start = Instant::now();
+    let (_, view) = store.append("cold", 2, "tail5", "a", &delta).await.unwrap();
+    let cold = start.elapsed();
+    check_window(&view.unwrap().messages, 1);
+    let cache = store.storage_json().await["estimatedCacheBytes"]
+        .as_u64()
+        .unwrap();
+    let start = Instant::now();
+    let (_, outcome, _) = store
+        .tool("cold", LIMIT, "decompress", &json!({"blockId":"b1"}))
+        .await;
+    let restore = start.elapsed();
+    assert_eq!(outcome, Some("success"));
+    let (_, view) = store
+        .append(
+            "cold",
+            4,
+            "new",
+            "b",
+            &[Message::text("last", Role::User, "done")],
+        )
+        .await
+        .unwrap();
+    assert_eq!(view.unwrap().messages.len(), history.len() + 2);
+    eprintln!(
+        "open={startup:?}, cold append={cold:?}, estimated cache={cache} B, restore={restore:?}"
+    );
+    drop(store);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 fn p95(samples: &[(Instant, Instant)]) -> Duration {
     let mut times: Vec<_> = samples.iter().map(|&(start, end)| end - start).collect();
     times.sort_unstable();
@@ -132,6 +183,9 @@ async fn durable_append() {
                     if i >= WARMUP {
                         samples.push((start, end));
                     }
+                    if sessions > 1 {
+                        assert_eq!(store.context_limit_of(&key).await, Some(LIMIT));
+                    }
                     check_window(&projection.messages, i + 1);
                     assert_eq!(projection.messages.last().unwrap().id, delta[0].id);
                     previous = id;
@@ -156,6 +210,11 @@ async fn durable_append() {
         let main_p95 = p95(&primary);
         eprintln!(
             "{sessions} sessions, {WARMUP} warmup + {SAMPLES} samples each, {n} folded x 128 B P95={main_p95:?}, total={rate:.1} appends/s"
+        );
+        let storage = store.storage_json().await;
+        eprintln!(
+            "cache={} B, redb={} B",
+            storage["estimatedCacheBytes"], storage["bytes"]
         );
         if sessions > 1 {
             let last_large = primary.last().unwrap().1;
