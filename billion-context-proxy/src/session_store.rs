@@ -2011,6 +2011,20 @@ impl Store {
             self.initialize(&mut guard, context_limit);
         }
         let entry = guard.as_mut().unwrap();
+        let reset_tail = if matches!(name, "acp_reset_window" | "reset_window") {
+            let keep = args
+                .get("keepRecent")
+                .or_else(|| args.get("keep_recent"))
+                .and_then(Value::as_u64)
+                .unwrap_or(6)
+                .min(32) as usize;
+            match entry.original_tail(self.db.clone(), keep).await {
+                Ok(tail) => tail,
+                Err(e) => return (e, Some("storage_error"), None),
+            }
+        } else {
+            Vec::new()
+        };
         let result = (|| match name {
             "acp_compress" | "compress" => {
                 match tool::parse_compress(&normalize_compress_args(args)) {
@@ -2305,13 +2319,6 @@ impl Store {
                         .unwrap_or("")
                         .trim()
                         .to_string();
-                    let keep_recent = args
-                        .get("keepRecent")
-                        .or_else(|| args.get("keep_recent"))
-                        .and_then(Value::as_u64)
-                        .map(|count| count as usize)
-                        .unwrap_or(6)
-                        .min(32);
                     let brief = args
                         .get("brief")
                         .and_then(Value::as_str)
@@ -2337,7 +2344,6 @@ impl Store {
                         .iter()
                         .map(|archive| archive.artifact_id.clone())
                         .collect();
-                    let tail_start = entry.last_messages.len().saturating_sub(keep_recent);
                     let mut header = format!(
                         "## Fresh window (explicit reset)\nreason: {}\ndropped folded blocks: {dropped_blocks}\nkept tail: last {} of {} messages\n",
                         if reason.is_empty() {
@@ -2345,8 +2351,8 @@ impl Store {
                         } else {
                             &reason
                         },
-                        entry.last_messages.len().saturating_sub(tail_start),
-                        entry.last_messages.len(),
+                        reset_tail.len(),
+                        entry.history.rows.len().max(entry.last_messages.len()),
                     );
                     if !artifacts.is_empty() {
                         header.push_str(&format!(
@@ -2362,7 +2368,7 @@ impl Store {
                         Role::User,
                         Content::Text(header.into()),
                     )];
-                    messages.extend(entry.last_messages[tail_start..].iter().cloned());
+                    messages.extend(reset_tail);
                     let token_count = estimate_messages_tokens(&messages) as u32;
                     let mut fresh = self.new_session(entry.context_limit);
                     fresh.process_turn(TurnInput {
@@ -5900,6 +5906,31 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn unfolding_a_single_message_replaces_the_anchor_even_when_length_is_unchanged() {
+        let (store, dir) = archive_test_store().await;
+        let messages = six_long_messages();
+        store.prepare("s", 200_000, &messages, 30_000, None).await;
+        let args = json!({"ranges":[{"start":"m00002", "end":"m00002", "summary":P3_SUMMARY}]});
+        assert_eq!(
+            store.tool("s", 200_000, "compress", &args).await.1,
+            Some("applied")
+        );
+        assert_eq!(
+            store
+                .tool("s", 200_000, "decompress", &json!({"blockId":"b1"}))
+                .await
+                .1,
+            Some("success")
+        );
+        assert_eq!(
+            store.existing("s").await.as_ref().unwrap().last_messages,
+            messages
+        );
+        drop(store);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
     async fn append_replays_after_restart_and_decompression_restores_the_originals() {
         let (store, dir) = archive_test_store().await;
         let messages = six_long_messages();
@@ -6293,6 +6324,15 @@ mod tests {
             .await;
         assert_eq!(outcome, Some("success"), "{text}");
         assert!(text.contains("fresh window reset"), "{text}");
+        assert_eq!(
+            &store
+                .existing("reset-live")
+                .await
+                .as_ref()
+                .unwrap()
+                .last_messages[1..],
+            &messages[2..]
+        );
         assert!(
             text.contains(&artifact),
             "the reset receipt must name the archived original: {text}"

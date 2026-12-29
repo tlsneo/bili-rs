@@ -195,22 +195,50 @@ impl Entry {
         Ok(change)
     }
 
-    pub(super) fn compact(&mut self, db: &dyn Storage) -> Result<()> {
-        if self.history.rows.len() == self.last_messages.len() {
-            if self.session.state().active_blocks().next().is_some() {
-                let mut visible = Vec::new();
-                for (i, block) in self.active_positions() {
-                    visible.push(match block {
-                        Some(id) => self.anchor(i, id),
-                        None => self.last_messages[i].clone(),
-                    });
-                }
-                self.last_messages = visible;
-            }
-            Ok(())
-        } else {
-            self.load_active(db)
+    // A reset keeps verbatim originals, even if its tail starts inside a fold.
+    pub(super) async fn original_tail(
+        &self,
+        db: Option<Arc<dyn Storage>>,
+        keep: usize,
+    ) -> Result<Vec<Message>> {
+        let tail = &self.last_messages[self.last_messages.len().saturating_sub(keep)..];
+        if !tail.iter().any(|m| m.summary_of_block.is_some()) {
+            return Ok(tail.to_vec());
         }
+        let rows = &self.history.rows;
+        let rows = rows[rows.len().saturating_sub(keep)..].to_vec();
+        tokio::task::spawn_blocking(move || {
+            let hashes: Vec<_> = rows.iter().map(|row| row.hash).collect();
+            let blobs = db.ok_or("missing session storage")?.blobs(&hashes)?;
+            rows.iter()
+                .zip(blobs)
+                .map(|(row, blob)| row.decode(&blob))
+                .collect()
+        })
+        .await
+        .map_err(err)?
+    }
+
+    pub(super) fn compact(&mut self, db: &dyn Storage) -> Result<()> {
+        // A one-message fold also replaces its original, without changing length.
+        if self
+            .last_messages
+            .iter()
+            .any(|m| m.summary_of_block.is_some())
+        {
+            return self.load_active(db);
+        }
+        if self.session.state().active_blocks().next().is_some() {
+            let mut visible = Vec::new();
+            for (i, block) in self.active_positions() {
+                visible.push(match block {
+                    Some(id) => self.anchor(i, id),
+                    None => self.last_messages[i].clone(),
+                });
+            }
+            self.last_messages = visible;
+        }
+        Ok(())
     }
 }
 
