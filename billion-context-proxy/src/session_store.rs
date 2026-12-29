@@ -1007,13 +1007,21 @@ impl Store {
         limit: u32,
         f: impl FnOnce(&mut Entry) -> T,
     ) -> T {
-        let mut guard = match self.begin(key, limit).await {
+        let mut guard = match self.lock_session(key).await {
             Ok(guard) => guard,
             Err(e) => {
                 eprintln!("session load failed: {e}");
                 return T::default();
             }
         };
+        // Only a new model request can change the window, not a late summary.
+        if guard
+            .as_ref()
+            .is_some_and(|entry| entry.context_limit != limit)
+        {
+            return T::default();
+        }
+        self.initialize(&mut guard, limit);
         let result = f(guard.as_mut().unwrap());
         if let Err(e) = self.persist(key, guard).await {
             eprintln!("session commit failed: {e}");
@@ -1820,7 +1828,7 @@ impl Store {
                         .state()
                         .blocks
                         .iter()
-                        .find(|block| block.id.to_string() == *block_id)
+                        .find(|block| block.active && block.id.to_string() == *block_id)
                         .map(speculation_signature);
                     if current.as_deref() != Some(signature.as_str()) {
                         mismatch = Some(format!("block {block_id} changed under the candidate"));
@@ -1999,12 +2007,7 @@ impl Store {
         } else {
             args
         };
-        if guard.is_none()
-            || (write
-                && guard
-                    .as_ref()
-                    .is_some_and(|e| e.context_limit != context_limit))
-        {
+        if guard.is_none() {
             self.initialize(&mut guard, context_limit);
         }
         let entry = guard.as_mut().unwrap();
@@ -3015,19 +3018,13 @@ impl Store {
         self.index.read().await.contains_key(key)
     }
 
-    /// The context window this conversation was last prepared with.
-    ///
-    /// Tool calls (`/__bili/plugin/tool`) carry no `x-bili-plugin-context-window`
-    /// header, so a host that falls back to the bare default (200_000) would
-    /// hand `with_entry` a *different* limit than the wire request used and
-    /// silently rebuild the session (refs, folded blocks and token counters
-    /// all reset) — every `mNNNNN` the nudge just printed then becomes
-    /// `unknown_ref`. Callers must reuse the stored limit instead.
+    /// The most recently committed window, without loading the transcript.
     pub async fn context_limit_of(&self, key: &str) -> Option<u32> {
-        self.existing(key)
+        self.index
+            .read()
             .await
-            .as_ref()
-            .map(|entry| entry.context_limit)
+            .get(key)
+            .map(|meta| meta.context_limit)
     }
 
     #[cfg(test)]
@@ -4718,6 +4715,7 @@ mod tests {
             "startup must not materialize state"
         );
         assert_eq!(store.index_count().await, 1);
+        assert_eq!(store.context_limit_of("lazy-key").await, Some(200_000));
         let stats = store.stats_json().await;
         assert_eq!(stats["sessions"].as_array().map(Vec::len), Some(1));
         assert_eq!(store.loaded_count().await, 0, "stats must stay lazy");
@@ -5769,6 +5767,26 @@ mod tests {
             store.fallback_plan("fold-live").await.is_some(),
             "a grown window may try again"
         );
+    }
+
+    #[tokio::test]
+    async fn delayed_summary_cannot_reset_a_new_model_window() {
+        let store = Store::new();
+        prepared_at("s", &store, 8_000, 7_300).await;
+        let plan = store.fallback_plan("s").await.unwrap();
+        store
+            .prepare("s", 200_000, &six_long_messages(), 30_000, None)
+            .await;
+        assert!(
+            store
+                .apply_fallback("s", 8_000, plan, &[FALLBACK_SUMMARY.into()], now_ms())
+                .await
+                .is_none()
+        );
+        let guard = store.existing("s").await;
+        let entry = guard.as_ref().unwrap();
+        assert_eq!(entry.context_limit, 200_000);
+        assert_eq!(entry.session.status().refs_allocated, 6);
     }
 
     #[tokio::test]
