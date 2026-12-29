@@ -6,6 +6,7 @@
 //! id. Only the lightweight session index is opened at startup.
 
 mod append;
+mod cache;
 mod records;
 use crate::storage::{Commit, Storage};
 use tokio::sync::OwnedMutexGuard;
@@ -569,7 +570,8 @@ type Slot = Arc<Mutex<Option<Entry>>>;
 
 #[derive(Clone)]
 pub struct Store {
-    inner: Arc<Mutex<HashMap<String, Slot>>>,
+    inner: Arc<Mutex<cache::Cache>>,
+    cache_budget: usize,
     index: Arc<RwLock<HashMap<String, SnapshotMeta>>>,
     db: Option<Arc<dyn Storage>>,
     dir: Option<Arc<PathBuf>>,
@@ -623,7 +625,8 @@ impl Default for Store {
 impl Store {
     pub fn new() -> Self {
         Self {
-            inner: Arc::new(Mutex::new(HashMap::new())),
+            inner: Arc::default(),
+            cache_budget: cache::BUDGET,
             index: Arc::new(RwLock::new(HashMap::new())),
             db: None,
             dir: None,
@@ -757,7 +760,10 @@ impl Store {
     }
 
     pub async fn storage_json(&self) -> Value {
-        let loaded = self.inner.lock().await.len();
+        let (loaded, bytes_cached) = {
+            let cache = self.inner.lock().await;
+            (cache.slots.len(), cache.bytes)
+        };
         let indexed = self.index.read().await.len();
         let dir = self.dir.as_deref().cloned().unwrap_or_default();
         let bytes = self
@@ -767,6 +773,7 @@ impl Store {
             .map_or(0, |m| m.len());
         json!({"requested":"full", "effective":"full", "degraded":false, "dir":dir,
             "sessions":indexed, "bytes":bytes, "loadedSessions":loaded, "indexedSessions":indexed,
+            "estimatedCacheBytes":bytes_cached, "cacheBudgetBytes":self.cache_budget,
             "engine":{"name":if self.db.is_some() {"redb"} else {"memory"}, "source":"rust"}})
     }
 
@@ -790,13 +797,7 @@ impl Store {
 
     // Only handle lookup is global. First load, projection and commit share the same session lock.
     async fn lock_session(&self, key: &str) -> Result<OwnedMutexGuard<Option<Entry>>, String> {
-        let slot = self
-            .inner
-            .lock()
-            .await
-            .entry(key.to_owned())
-            .or_default()
-            .clone();
+        let slot = self.inner.lock().await.acquire(key);
         let mut guard = slot.lock_owned().await;
         if guard.is_none()
             && self.index.read().await.contains_key(key)
@@ -809,6 +810,8 @@ impl Store {
                     .await
                     .map_err(|e| e.to_string())??,
             );
+            self.account(key, guard.as_ref().unwrap().cache_bytes(), None)
+                .await;
         }
         Ok(guard)
     }
@@ -851,14 +854,17 @@ impl Store {
             } else {
                 entry.change(key, &meta)?
             };
-            let index = self.index.clone();
+            let store = self.clone();
             return tokio::spawn(async move {
                 match db.commit(change).await? {
                     Commit::Applied => (),
                     Commit::Replay(_) => return Err("operation already committed".into()),
                 }
-                index.write().await.insert(meta.key.clone(), meta);
+                let key = meta.key.clone();
+                store.index.write().await.insert(key.clone(), meta);
+                let bytes = entry.cache_bytes();
                 *slot = Some(entry);
+                store.account(&key, bytes, Some(slot)).await;
                 Ok(())
             })
             .await
@@ -2689,7 +2695,14 @@ impl Store {
 
     async fn session_rows(&self) -> Vec<Value> {
         let mut index = self.index.read().await.clone();
-        let slots = self.inner.lock().await.clone();
+        let slots: Vec<_> = self
+            .inner
+            .lock()
+            .await
+            .slots
+            .iter()
+            .map(|(key, item)| (key.clone(), item.slot.clone()))
+            .collect();
         let mut sessions = Vec::new();
         for (key, slot) in slots {
             if let Ok(guard) = slot.try_lock()
@@ -2928,7 +2941,7 @@ impl Store {
     pub async fn has(&self, key: &str) -> bool {
         {
             let inner = self.inner.lock().await;
-            if inner.contains_key(key) {
+            if inner.slots.contains_key(key) {
                 return true;
             }
         }
@@ -2952,7 +2965,7 @@ impl Store {
 
     #[cfg(test)]
     async fn loaded_count(&self) -> usize {
-        self.inner.lock().await.len()
+        self.inner.lock().await.slots.len()
     }
 
     #[cfg(test)]
@@ -5524,7 +5537,7 @@ mod tests {
         };
         change.records.push((0, 0, b"invalid".to_vec()));
         store.db.as_ref().unwrap().commit(change).await.unwrap();
-        store.inner.lock().await.clear();
+        *store.inner.lock().await = cache::Cache::default();
         let err = store
             .cleanup_artifacts(now_ms() + 10_000, 0)
             .await
@@ -5842,6 +5855,26 @@ mod tests {
                 .index(),
             8
         );
+        drop(store);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn cache_evicts_idle_entries_not_a_locked_session() {
+        let (mut store, dir) = archive_test_store().await;
+        let messages = six_long_messages();
+        store.prepare("a", 200_000, &messages, 30_000, None).await;
+        let held = store.existing("a").await;
+        store.cache_budget = store.inner.lock().await.bytes;
+        store.prepare("b", 200_000, &messages, 30_000, None).await;
+        assert_eq!(store.loaded_count().await, 1);
+        assert!(store.inner.lock().await.slots.contains_key("a"));
+        drop(held);
+        assert_eq!(
+            store.existing("b").await.as_ref().unwrap().last_messages,
+            messages
+        );
+        assert!(!store.inner.lock().await.slots.contains_key("a"));
         drop(store);
         std::fs::remove_dir_all(dir).unwrap();
     }
