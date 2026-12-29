@@ -43,6 +43,8 @@ mod prune;
 mod replay;
 mod session_report;
 mod session_store;
+#[cfg(test)]
+mod session_bench;
 mod summarizer;
 mod summary_carry;
 #[cfg(test)]
