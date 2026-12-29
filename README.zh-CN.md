@@ -18,13 +18,15 @@
 
 ## 安装到 Pi
 
-先安装 Pi。如果正在使用原版 `billion-context`，请先停用它。从 [GitHub Releases](https://github.com/tlsneo/bili-rs/releases) 下载 macOS ARM64、Linux x86_64 或 Linux ARM64 对应的 `.tar.gz`，解压后在上级目录执行：
+**新机器上直接编译安装：** 见[源码安装指南](docs/install.md)，包含可复制的安装命令、自动启动原理、验证和更新步骤。
+
+**使用预编译包：** 安装好 Pi，停用原版 `billion-context`（如已启用）。从 [GitHub Releases](https://github.com/tlsneo/bili-rs/releases) 下载 macOS ARM64、Linux x86_64 或 Linux ARM64 对应的 `.tar.gz`，解压后在上级目录执行：
 
 ```sh
 pi install ./bili-rs-pi
 ```
 
-保留解压目录，重启 Pi，发一条消息后输入 `/acp` 查看上下文、折叠和用量。发行包内置 Rust 引擎，首次使用自动启动。无需编译，也无需更换模型服务。见[源码安装与配置](plugins/pi/README.md)。
+保留解压目录，重启 Pi，发一条消息后输入 `/acp` 查看上下文、折叠和用量。发行包内置 Rust 引擎，首次使用自动启动。无需编译，也无需更换模型服务。见[底栏与配置说明](plugins/pi/README.md)。
 
 ## 长会话的本地开销
 

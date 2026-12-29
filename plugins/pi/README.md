@@ -27,9 +27,9 @@ macOS 版本未做 Apple 公证。若系统拦截首次启动，先核对发布�
 
 `C` 是累计压缩成功的区间数，一次调用可以压缩多个区间。`D` 是成功展开摘要的次数，`R` 是成功读取归档原文的次数（`retrieve_raw`，不含普通 `read`）。`T1`～`T3` 是各层当前活动的摘要数。`↓` 是累计折叠的估算 Token 量，不是净节省量，也不是当前窗口占用。
 
-## 从源码安装（开发者）
+## 从源码安装
 
-在仓库根目录执行：
+新机器请看[源码安装指南](https://github.com/tlsneo/bili-rs/blob/main/docs/install.md)。如果已克隆仓库，在仓库根目录执行：
 
 ```sh
 cargo build --release --locked -p billion-context-proxy

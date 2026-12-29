@@ -18,13 +18,15 @@ Suppose you read thousands of lines of logs to fix a broken build. Once the buil
 
 ## Install in Pi
 
-Install Pi first. If you use the original `billion-context` extension, disable it before installing this one. Download the `.tar.gz` for macOS ARM64, Linux x86_64 or Linux ARM64 from [GitHub Releases](https://github.com/tlsneo/bili-rs/releases). Extract it and run this from the parent directory:
+**Building on a new machine?** Follow the [source installation guide (Chinese)](docs/install.md) for setup, automatic startup, verification and updates.
+
+For prebuilt packages, install Pi first. If you use the original `billion-context` extension, disable it before installing this one. Download the `.tar.gz` for macOS ARM64, Linux x86_64 or Linux ARM64 from [GitHub Releases](https://github.com/tlsneo/bili-rs/releases). Extract it and run this from the parent directory:
 
 ```sh
 pi install ./bili-rs-pi
 ```
 
-Keep the extracted directory in place. Restart Pi, send a message and run `/acp` to see context usage, folds and token counts. The bundled Rust engine starts automatically. No Rust toolchain or provider changes required. See [source installation and configuration](plugins/pi/README.md).
+Keep the extracted directory in place. Restart Pi, send a message and run `/acp` to see context usage, folds and token counts. The bundled Rust engine starts automatically. No Rust toolchain or provider changes required. See [footer and configuration details](plugins/pi/README.md).
 
 ## Local performance
 
