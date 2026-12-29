@@ -806,7 +806,7 @@ impl Store {
     }
 
     // Only handle lookup is global. First load, projection and commit share the same session lock.
-    async fn lock_session(&self, key: &str) -> Result<OwnedMutexGuard<Option<Entry>>, String> {
+    async fn lock_entry(&self, key: &str) -> Result<OwnedMutexGuard<Option<Entry>>, String> {
         let slot = self.inner.lock().await.acquire(key);
         let mut guard = slot.lock_owned().await;
         if guard.is_none()
@@ -825,6 +825,26 @@ impl Store {
             let bytes = entry.cache_bytes();
             *guard = Some(entry);
             self.account(key, bytes, None).await;
+        }
+        Ok(guard)
+    }
+
+    // Tools and cursor appends have no wire transcript to borrow from.
+    async fn lock_session(&self, key: &str) -> Result<OwnedMutexGuard<Option<Entry>>, String> {
+        let mut guard = self.lock_entry(key).await?;
+        if let Some(entry) = guard.as_ref()
+            && entry.last_messages.is_empty()
+            && !entry.history.rows.is_empty()
+            && let Some(db) = self.db.clone()
+        {
+            guard = tokio::task::spawn_blocking(move || {
+                guard.as_mut().unwrap().load_active(db.as_ref())?;
+                Ok::<_, String>(guard)
+            })
+            .await
+            .map_err(|e| e.to_string())??;
+            self.account(key, guard.as_ref().unwrap().cache_bytes(), None)
+                .await;
         }
         Ok(guard)
     }
@@ -875,6 +895,9 @@ impl Store {
                 }
                 let key = meta.key.clone();
                 store.index.write().await.insert(key.clone(), meta);
+                if entry.history.wire {
+                    entry.last_messages = Vec::new();
+                }
                 let bytes = entry.cache_bytes();
                 *slot = Some(entry);
                 store.account(&key, bytes, Some(slot)).await;
@@ -915,7 +938,7 @@ impl Store {
         key: &str,
         context_limit: u32,
     ) -> Result<OwnedMutexGuard<Option<Entry>>, String> {
-        let mut guard = self.lock_session(key).await?;
+        let mut guard = self.lock_entry(key).await?;
         self.initialize(&mut guard, context_limit);
         Ok(guard)
     }
@@ -1180,9 +1203,10 @@ impl Store {
                 .iter()
                 .zip(messages)
                 .all(|(row, message)| row.matches(message));
+        entry.history.wire = true;
         let active;
         let input = if verified {
-            active = entry.extend_active(&messages[prefix..]);
+            active = entry.verified_wire(messages);
             &active[..]
         } else {
             entry.invalidate_edited_blocks(messages);
@@ -6023,6 +6047,36 @@ mod tests {
         assert_eq!(actual.protected_refs, expected.protected_refs);
         assert_eq!(actual.token_snapshot, expected.token_snapshot);
         drop(disk);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn wire_resends_release_plaintext_but_delta_can_resume() {
+        let (store, dir) = archive_test_store().await;
+        let original = "x".repeat(65_536);
+        for _ in 0..2 {
+            let text: Arc<str> = original.as_str().into();
+            let weak = Arc::downgrade(&text);
+            let history = [Message::new("first", Role::User, Content::Text(text))];
+            store.prepare("s", 200_000, &history, 16_384, None).await;
+            drop(history);
+            assert!(
+                weak.upgrade().is_none(),
+                "idle session retained the wire body"
+            );
+        }
+        let delta = [Message::text("next", Role::Assistant, "reply")];
+        let (_, view) = store.append("s", 2, "first", "op", &delta).await.unwrap();
+        let view = view.unwrap();
+        assert_eq!(view.messages.len(), 2);
+        assert!(
+            view.messages[0]
+                .content
+                .body()
+                .unwrap()
+                .ends_with(&original)
+        );
+        drop(store);
         std::fs::remove_dir_all(dir).unwrap();
     }
 

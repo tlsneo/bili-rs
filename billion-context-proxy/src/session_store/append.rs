@@ -57,6 +57,7 @@ impl Store {
         let next = version + 1;
         op.result = next.to_string().into_bytes();
         entry.history.pending.op = Some(op);
+        entry.history.wire = false;
         let messages = entry.extend_active(delta);
         let raw = entry
             .raw_input_estimate

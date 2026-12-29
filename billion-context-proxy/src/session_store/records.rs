@@ -40,6 +40,10 @@ pub(super) struct History {
     pub replace: bool,
     append_from: Option<usize>,
     pub rows: Vec<MessageRecord>,
+    // Full resends supply their own bodies. Keep only the positions of visible
+    // originals and summary anchors; an unfolded transcript needs no map.
+    pub wire: bool,
+    pub visible: Option<Vec<(usize, Option<BlockId>)>>,
     cursor: u32,
     blocks: Vec<Flags>,
     pub pending: Change,
@@ -66,6 +70,9 @@ impl History {
             }
         }
         let len = start + messages.len();
+        if append && let Some(visible) = &mut self.visible {
+            visible.extend((start..len).map(|i| (i, None)));
+        }
         for i in len..self.rows.len() {
             self.pending.records.push((MESSAGE, i as u64, vec![]));
         }
@@ -124,6 +131,21 @@ impl History {
 }
 
 impl Entry {
+    pub(super) fn verified_wire<'a>(
+        &mut self,
+        messages: &'a [Message],
+    ) -> std::borrow::Cow<'a, [Message]> {
+        let prefix = self.history.rows.len();
+        let Some(visible) = &self.history.visible else {
+            self.history.append_from = Some(prefix);
+            return messages.into();
+        };
+        self.history.append_from = Some(visible.len());
+        let mut active = self.project_visible(messages, visible);
+        active.extend_from_slice(&messages[prefix..]);
+        active.into()
+    }
+
     pub(super) fn extend_active(&mut self, delta: &[Message]) -> Vec<Message> {
         let mut active = std::mem::take(&mut self.last_messages);
         self.history.append_from = Some(active.len());
@@ -215,8 +237,23 @@ impl Entry {
         .map_err(err)?
     }
 
+    fn project_visible(
+        &self,
+        messages: &[Message],
+        positions: &[(usize, Option<BlockId>)],
+    ) -> Vec<Message> {
+        positions
+            .iter()
+            .map(|&(i, block)| match block {
+                Some(id) => self.anchor(i, id),
+                None => messages[i].clone(),
+            })
+            .collect()
+    }
+
     pub(super) fn compact(&mut self, db: &dyn Storage) -> Result<()> {
-        // A one-message fold also replaces its original, without changing length.
+        self.index_visible();
+        // Validate restored originals before acknowledging even a one-message unfold.
         if self
             .last_messages
             .iter()
@@ -224,15 +261,10 @@ impl Entry {
         {
             return self.load_active(db);
         }
-        if self.session.state().active_blocks().next().is_some() {
-            let mut visible = Vec::new();
-            for (i, block) in self.active_positions() {
-                visible.push(match block {
-                    Some(id) => self.anchor(i, id),
-                    None => self.last_messages[i].clone(),
-                });
-            }
-            self.last_messages = visible;
+        if !self.history.wire
+            && let Some(positions) = &self.history.visible
+        {
+            self.last_messages = self.project_visible(&self.last_messages, positions);
         }
         Ok(())
     }
@@ -309,6 +341,7 @@ impl Store {
         }
         entry.session = self.new_session(entry.context_limit);
         *entry.session.state_mut() = state;
+        entry.index_visible();
         entry.load_active(db)?;
         entry.session.restore_view(&entry.last_messages);
         if entry.fold_journal.iter().any(|j| j.phase != "end") {
@@ -321,7 +354,11 @@ impl Store {
 impl Entry {
     // Keep the opening user and one anchor per block in transcript order. The
     // kernel replaces each anchor with the same carrier as on a full resend.
-    fn active_positions(&self) -> Vec<(usize, Option<BlockId>)> {
+    fn index_visible(&mut self) {
+        if self.session.state().active_blocks().next().is_none() {
+            self.history.visible = None;
+            return;
+        }
         let mut owners = HashMap::new();
         for b in self.session.state().active_blocks() {
             for id in &b.effective {
@@ -334,18 +371,20 @@ impl Entry {
             .iter()
             .position(|r| r.message.role == Role::User);
         let mut seen = HashSet::new();
-        self.history
-            .rows
-            .iter()
-            .enumerate()
-            .filter_map(|(i, r)| {
-                let owner = owners
-                    .get(r.message.id.base())
-                    .copied()
-                    .filter(|_| Some(i) != first);
-                owner.is_none_or(|id| seen.insert(id)).then_some((i, owner))
-            })
-            .collect()
+        self.history.visible = Some(
+            self.history
+                .rows
+                .iter()
+                .enumerate()
+                .filter_map(|(i, r)| {
+                    let owner = owners
+                        .get(r.message.id.base())
+                        .copied()
+                        .filter(|_| Some(i) != first);
+                    owner.is_none_or(|id| seen.insert(id)).then_some((i, owner))
+                })
+                .collect(),
+        );
     }
 
     // SyncBlocks needs an original id; the budget must charge the carrier, not its original.
@@ -357,7 +396,16 @@ impl Entry {
     }
 
     pub(super) fn load_active(&mut self, db: &dyn Storage) -> Result<()> {
-        let positions = self.active_positions();
+        let all;
+        let positions = match &self.history.visible {
+            Some(visible) => visible,
+            None => {
+                all = (0..self.history.rows.len())
+                    .map(|i| (i, None))
+                    .collect::<Vec<_>>();
+                &all
+            }
+        };
         let mut messages = Vec::with_capacity(positions.len());
         for chunk in positions.chunks(256) {
             let hashes: Vec<_> = chunk
