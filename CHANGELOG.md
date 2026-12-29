@@ -1,5 +1,9 @@
 # Changelog
 
+## Pi extension and proxy 0.2.2
+
+- Show compressed ranges, decompressions, raw archive reads, active tiers and estimated folded tokens in the Pi footer. Retrying a successful archive read with the same tool call ID counts once.
+
 ## Pi extension and proxy 0.2.1
 
 - Fix `/acp` using message text alone despite Pi reporting prompt usage. Show the latest prompt separately from session totals and use its overhead to estimate pressure on the next turn.
