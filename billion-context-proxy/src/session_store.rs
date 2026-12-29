@@ -5,6 +5,7 @@
 //! through the current kernel state. Session state lives here, keyed by that
 //! id. Only the lightweight session index is opened at startup.
 
+mod append;
 mod records;
 use crate::storage::{Commit, Storage};
 use tokio::sync::OwnedMutexGuard;
@@ -5790,6 +5791,58 @@ mod tests {
         crate::anthropic::to_core(&body)
             .expect("valid test fixture")
             .messages
+    }
+
+    #[tokio::test]
+    async fn append_replays_after_restart_and_decompression_restores_the_originals() {
+        let (store, dir) = archive_test_store().await;
+        let messages = six_long_messages();
+        let args = json!({"ranges": [{"start":"m00002", "end":"m00003", "summary":P3_SUMMARY}]});
+        store.prepare("s", 200_000, &messages, 30_000, None).await;
+        assert_eq!(
+            store.tool("s", 200_000, "compress", &args).await.1,
+            Some("applied")
+        );
+        let parent = messages.last().unwrap().id.as_str();
+        let delta = [
+            Message::tool_call("call", "read", "t1", "{}"),
+            Message::tool_result("result", "read", "t1", "data"),
+        ];
+        let (v, view) = store.append("s", 2, parent, "a", &delta).await.unwrap();
+        let view = view.unwrap();
+        assert!(view.messages[1].summary_of_block.is_some());
+        assert_eq!(view.messages.len(), messages.len() + 1);
+        drop(store);
+        let store = Store::with_dir(dir.clone()).await;
+        let (ack, repeated) = store.append("s", 2, parent, "a", &delta).await.unwrap();
+        assert_eq!(ack, v);
+        assert!(repeated.is_none());
+        assert!(
+            store
+                .append("s", 2, parent, "a", &delta[..1])
+                .await
+                .is_err()
+        );
+        assert!(store.append("s", v, parent, "b", &delta).await.is_err());
+        store
+            .tool("s", 200_000, "decompress", &json!({"blockId":"b1"}))
+            .await;
+        let entry = store.existing("s").await;
+        let entry = entry.as_ref().unwrap();
+        assert_eq!(&entry.last_messages[..messages.len()], messages);
+        assert_eq!(&entry.last_messages[messages.len()..], delta);
+        assert_eq!(
+            entry
+                .session
+                .state()
+                .refs
+                .ref_of(&delta[1].id)
+                .unwrap()
+                .index(),
+            8
+        );
+        drop(store);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[tokio::test]

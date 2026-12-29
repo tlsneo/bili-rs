@@ -1,6 +1,7 @@
 //! A session submits at most one change at a time. All records, including the
 //! replay receipt, become visible together after the durable commit.
 use futures_util::future::BoxFuture;
+use sha2::{Digest, Sha256};
 
 pub type Result<T> = std::result::Result<T, String>;
 pub type Hash = [u8; 32];
@@ -9,6 +10,18 @@ pub struct Op {
     pub id: String,
     pub fingerprint: Hash,
     pub result: Vec<u8>,
+}
+
+impl Op {
+    pub fn new(id: String, input: &impl serde::Serialize) -> Result<Self> {
+        let mut digest = Sha256::new();
+        serde_json::to_writer(&mut digest, input).map_err(|e| e.to_string())?;
+        Ok(Self {
+            id,
+            fingerprint: digest.finalize().into(),
+            result: Vec::new(),
+        })
+    }
 }
 
 #[derive(Default)]
