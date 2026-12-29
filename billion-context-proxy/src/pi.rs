@@ -1,0 +1,76 @@
+//! Local Pi transport. The extension, not the proxy, owns provider traffic.
+use super::*;
+use axum::Json;
+use serde::Deserialize;
+use session_store::Store;
+
+pub async fn router() -> Router {
+    let sessions = Store::with_dir(sessions_dir().join("pi"))
+        .await
+        .with_compress_settings(&startup_compress_settings());
+    Router::new()
+        .route("/__bili/plugin/manifest", get(manifest))
+        .route("/__bili/plugin/tool", post(plugin_tool_handler))
+        .route("/__bili/plugin/status", get(plugin_status_handler))
+        .route("/__bili/plugin/usage", post(usage))
+        .with_state(sessions)
+}
+
+async fn manifest() -> Json<Value> {
+    let mut tools = advertised_tools(true);
+    // A fresh window must be a Pi tree operation, not a reset behind Pi's back.
+    tools.retain(|tool| tool["name"] != "reset_window");
+    for tool in &mut tools {
+        match tool["name"].as_str().unwrap() {
+            "decompress" => {
+                tool["description"] = json!(
+                    "Unfold a block in the next model context. For a bounded read without unfolding, use retrieve_raw instead."
+                );
+                tool["input_schema"]["properties"] =
+                    json!({"blockId": {"type":"string", "description":"Block ID, e.g. b5"}});
+            }
+            "search_context" => {
+                tool["description"] = json!("Search active compressed summaries by keyword.")
+            }
+            "acp_status" | "acp_cache" => {
+                tool["description"] = if tool["name"] == "acp_cache" {
+                    json!("Show cumulative input, cache reads and output for this Pi session.")
+                } else {
+                    json!("Show context usage, active folds and recommended compression ranges.")
+                };
+                tool["input_schema"]["properties"] = json!({});
+            }
+            "compress" => tool["input_schema"]["required"] = json!(["content"]),
+            _ => {}
+        }
+    }
+    Json(json!({"tools": {"anthropic": tools}}))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Report {
+    conversation_id: String,
+    request_id: String,
+    model: String,
+    usage: usage::Usage,
+}
+
+async fn usage(State(store): State<Store>, Json(report): Json<Report>) -> Response {
+    match store
+        .record_usage(
+            &report.conversation_id,
+            Some(&report.model),
+            report.usage,
+            Some(&report.request_id),
+        )
+        .await
+    {
+        Ok(()) => Json(json!({"ok": true})).into_response(),
+        Err(error) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({"error":error})),
+        )
+            .into_response(),
+    }
+}

@@ -18,7 +18,7 @@ use crate::usage_ledger::{Finish, RequestRecord};
 
 /// Billing numbers for one upstream response.  All counters are cumulative
 /// session totals, so callers add rather than overwrite.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Usage {
     pub input: u64,
     pub cached: u64,

@@ -2486,6 +2486,17 @@ impl Store {
                 ),
                 Err(err) => (format!("[search refused: {err}]"), Some("refused"), None),
             },
+            "acp_cache" if entry.protocol == "pi" => (
+                format!(
+                    "{} response(s): {} input tokens, {} cached, {} output.",
+                    entry.cache_samples,
+                    entry.context_tokens_total,
+                    entry.cached_tokens,
+                    entry.output_tokens
+                ),
+                Some("success"),
+                None,
+            ),
             "acp_status" | "status" | "acp_cache" => {
                 let status = entry.session.status();
                 (
@@ -3185,7 +3196,7 @@ fn status_body(key: &str, entry: &Entry) -> Value {
         "sessionId": key,
         "conversationId": key,
         "label": key,
-        "pluginAgent": "dsh",
+        "pluginAgent": if entry.protocol == "pi" { "pi" } else { "dsh" },
         "contextLimit": entry.context_limit,
         "modelContextLimit": entry.context_limit,
         "contextTokens": shown_tokens,

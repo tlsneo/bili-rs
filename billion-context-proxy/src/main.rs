@@ -37,6 +37,12 @@ mod d1b_runner;
 mod dsh_compaction;
 mod message_record;
 mod openai;
+#[cfg(unix)]
+mod pi;
+#[cfg(unix)]
+mod pi_server;
+#[cfg(unix)]
+use pi::router as pi_router;
 mod pricing;
 mod prune;
 mod redb_store;
@@ -2652,6 +2658,14 @@ fn pid_alive(pid: u32) -> bool {
 
 #[tokio::main]
 async fn main() {
+    #[cfg(unix)]
+    if std::env::args().nth(1).as_deref() == Some("pi") {
+        if let Err(err) = pi_server::run().await {
+            eprintln!("[billion-context-proxy] Pi: {err}");
+            std::process::exit(1);
+        }
+        return;
+    }
     let opts = opts_from_args();
     if !opts.allow_remote_bind && !host_is_loopback(&opts.host) {
         eprintln!(
