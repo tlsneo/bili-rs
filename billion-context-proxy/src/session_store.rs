@@ -1995,15 +1995,21 @@ impl Store {
                 | "acp_reset_window"
                 | "reset_window"
         );
+        let mut count_read = matches!(name, "acp_retrieve_raw" | "retrieve_raw")
+            || (matches!(name, "acp_retrieve" | "retrieve") && args["mode"] == "original");
         let call_id = tool_call_id.or_else(|| args.get("tool_call_id").and_then(Value::as_str));
         // Fingerprint what the host submitted, not a nondeterministic external summary.
         let mut operation = None;
-        if write && let Some(id) = call_id {
+        if (write || count_read)
+            && let Some(id) = call_id
+        {
             let op = match crate::storage::Op::new(format!("tool:{id}"), &(name, args)) {
                 Ok(op) => op,
                 Err(e) => return (e, Some("storage_error"), None),
             };
             match self.replay(key, &op).await {
+                // Read receipts deduplicate the counter, not the archived text.
+                Ok(Some(_)) if count_read => count_read = false,
                 Ok(Some(bytes)) => {
                     let (text, outcome, blocks): (String, String, Option<u32>) =
                         match serde_json::from_slice(&bytes) {
@@ -2598,14 +2604,21 @@ impl Store {
             }
             other => (format!("[unknown tool: {other}]"), Some("refused"), None),
         })();
-        if let Some(mut op) = operation
+        count_read &= result.1 == Some("success") && !result.0.is_empty();
+        if count_read {
+            entry.session.state_mut().stats.retrieval_count += 1;
+            entry.history.pending.op = operation;
+        } else if write
+            && let Some(mut op) = operation
             && matches!(result.1, Some("success" | "applied" | "partial"))
         {
             op.result =
                 serde_json::to_vec(&result).expect("tool reply contains only strings and a count");
             entry.history.pending.op = Some(op);
         }
-        if write && let Err(e) = self.persist(key, guard).await {
+        if (write || count_read)
+            && let Err(e) = self.persist(key, guard).await
+        {
             return (e, Some("storage_error"), None);
         }
         result
@@ -6213,13 +6226,9 @@ mod tests {
         );
 
         // The block id is enough to reach the original without a live ref.
+        let read = json!({"block": block, "tool_call_id": "read-1"});
         let (text, outcome, _) = store
-            .tool(
-                "archive-live",
-                200_000,
-                "retrieve_raw",
-                &json!({"block": block}),
-            )
+            .tool("archive-live", 200_000, "retrieve_raw", &read)
             .await;
         assert_eq!(outcome, Some("success"), "{text}");
         assert!(text.contains("bytes stored"), "{text}");
@@ -6238,6 +6247,18 @@ mod tests {
                 .unwrap_or(0)
                 > 0
         );
+
+        drop(store);
+        let store = Store::with_dir(dir.clone()).await;
+        let replay = store
+            .tool("archive-live", 200_000, "retrieve_raw", &read)
+            .await;
+        assert_eq!(replay.0, text);
+        {
+            let session = store.existing("archive-live").await;
+            let state = session.as_ref().unwrap().session.state();
+            assert_eq!(state.stats.retrieval_count, 1);
+        }
 
         // The documented spelling: retrieve with mode=original, bounded by limit.
         let (text, outcome, _) = store
