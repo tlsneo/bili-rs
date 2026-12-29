@@ -12,6 +12,8 @@ const REFERENCE: u8 = 2;
 const BLOCK: u8 = 3;
 const FLAGS: u8 = 4;
 const FOLDS: u8 = 5;
+#[cfg(unix)]
+pub(super) const PI_VIEW: u8 = 6;
 
 fn err(e: impl std::fmt::Display) -> String {
     e.to_string()
@@ -139,10 +141,27 @@ impl History {
 }
 
 impl Entry {
-    pub(super) fn verified_wire<'a>(
+    pub(super) fn reconcile_history<'a>(
         &mut self,
         messages: &'a [Message],
     ) -> std::borrow::Cow<'a, [Message]> {
+        let rows = &self.history.rows;
+        if !rows.is_empty()
+            && !self.history.reset
+            && messages.len() >= rows.len()
+            && rows
+                .iter()
+                .zip(messages)
+                .all(|(row, message)| row.matches(message))
+        {
+            return self.verified_wire(messages);
+        }
+        self.invalidate_edited_blocks(messages);
+        self.history.replace = true;
+        messages.into()
+    }
+
+    fn verified_wire<'a>(&mut self, messages: &'a [Message]) -> std::borrow::Cow<'a, [Message]> {
         let prefix = self.history.rows.len();
         let Some(visible) = &self.history.visible else {
             self.history.append_from = Some(prefix);

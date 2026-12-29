@@ -10,10 +10,36 @@ pub async fn router() -> Router {
         .with_compress_settings(&startup_compress_settings());
     Router::new()
         .route("/__bili/plugin/manifest", get(manifest))
+        .route("/__bili/plugin/turn", post(turn))
         .route("/__bili/plugin/tool", post(plugin_tool_handler))
         .route("/__bili/plugin/status", get(plugin_status_handler))
         .route("/__bili/plugin/usage", post(usage))
         .with_state(sessions)
+}
+
+async fn turn(
+    State(store): State<Store>,
+    Json(turn): Json<session_store::pi_turn::Turn>,
+) -> Response {
+    if turn.conversation_id.trim().is_empty()
+        || turn.operation_id.is_empty()
+        || turn.context_limit == 0
+    {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error":"missing session, operation or context limit"})),
+        )
+            .into_response();
+    }
+    match store.pi_turn(turn).await {
+        Ok(Some(bytes)) => ([(header::CONTENT_TYPE, "application/json")], bytes).into_response(),
+        Ok(None) => Json(json!({"resync":true})).into_response(),
+        Err(error) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({"error":error})),
+        )
+            .into_response(),
+    }
 }
 
 async fn manifest() -> Json<Value> {

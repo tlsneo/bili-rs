@@ -22,12 +22,8 @@ impl Store {
         }
     }
 
-    /// The durable ACK is the committed version. Only a new turn produces a
-    /// projection: a retry must neither run the kernel nor resend a model call.
-    #[allow(
-        dead_code,
-        reason = "Rust delta entry point; provider requests still carry full transcripts"
-    )]
+    /// Direct storage benchmark: no host-side projection receipt.
+    #[cfg(test)]
     pub async fn append(
         &self,
         key: &str,
@@ -47,11 +43,7 @@ impl Store {
         if version != entry.version || tail != Some(parent) {
             return Err("append cursor changed; reconcile history".into());
         }
-        let mut ids = std::collections::HashSet::new();
-        if delta
-            .iter()
-            .any(|m| !ids.insert(&m.id) || entry.session.state().refs.get(&m.id).is_some())
-        {
+        if !entry.fresh_delta(delta) {
             return Err("existing message id; reconcile history".into());
         }
         let next = version + 1;
@@ -59,6 +51,18 @@ impl Store {
         let mut guard = self.with_messages(key, guard).await?;
         let entry = guard.as_mut().unwrap();
         entry.history.pending.op = Some(op);
+        let prepared = self.project_delta(key, entry, delta);
+        self.persist(key, guard).await?;
+        Ok((next, Some(prepared)))
+    }
+
+    #[cfg(any(unix, test))]
+    pub(super) fn project_delta(
+        &self,
+        key: &str,
+        entry: &mut Entry,
+        delta: &[Message],
+    ) -> Prepared {
         entry.history.source = ViewSource::Cursor;
         let messages = entry.extend_active(delta);
         let raw = entry
@@ -66,8 +70,16 @@ impl Store {
             .unwrap_or_default()
             .saturating_add(estimate_messages_tokens(delta));
         let overhead = entry.fixed_overhead_estimate.unwrap_or_default();
-        let prepared = self.project(key, entry, &messages, raw, overhead, None, false);
-        self.persist(key, guard).await?;
-        Ok((next, Some(prepared)))
+        self.project(key, entry, &messages, raw, overhead, None, false)
+    }
+}
+
+impl Entry {
+    #[cfg(any(unix, test))]
+    pub(super) fn fresh_delta(&self, delta: &[Message]) -> bool {
+        let mut ids = std::collections::HashSet::new();
+        delta
+            .iter()
+            .all(|m| ids.insert(&m.id) && self.session.state().refs.get(&m.id).is_none())
     }
 }

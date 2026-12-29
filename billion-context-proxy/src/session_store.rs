@@ -9,6 +9,8 @@ mod append;
 mod cache;
 #[cfg(test)]
 mod io_test;
+#[cfg(unix)]
+pub mod pi_turn;
 mod records;
 use crate::storage::{Commit, Storage};
 use records::ViewSource;
@@ -1199,32 +1201,12 @@ impl Store {
             entry.min_compress_range = policy.min_compress_range.or(entry.min_compress_range);
             entry.max_summary_length = policy.max_summary_length.or(entry.max_summary_length);
         }
-        // A wire resend has no trusted cursor: check the complete prefix before
-        // reusing an active window. An edit goes through full reconciliation.
-        let prefix = entry.history.rows.len();
-        let verified = prefix != 0
-            && !entry.history.reset
-            && messages.len() >= prefix
-            && entry
-                .history
-                .rows
-                .iter()
-                .zip(messages)
-                .all(|(row, message)| row.matches(message));
         entry.history.source = ViewSource::Wire;
-        let active;
-        let input = if verified {
-            active = entry.verified_wire(messages);
-            &active[..]
-        } else {
-            entry.invalidate_edited_blocks(messages);
-            entry.history.replace = true;
-            messages
-        };
+        let input = entry.reconcile_history(messages);
         let prepared = self.project(
             key,
             entry,
-            input,
+            &input,
             raw_input_estimate,
             fixed_overhead_estimate,
             model,
@@ -1333,7 +1315,8 @@ impl Store {
             render: RenderStrategy::TextOnly,
             now,
         };
-        let turn = if entry.history.replace {
+        // Pi supplies stable ids. Identical prose in two entries is not a resend.
+        let turn = if entry.history.replace && entry.protocol != "pi" {
             entry.session.process_turn(input)
         } else {
             entry.session.process_active_turn(input)
