@@ -158,9 +158,9 @@ fn write_batch(
             let key = change.key.as_str();
             if let Some(op) = &change.op {
                 if let Some(value) = receipts.get((key, op.id.as_str()))? {
-                    let (fingerprint, result) = value.value();
+                    let (fingerprint, _) = value.value();
                     results.push(if *fingerprint == op.fingerprint {
-                        Ok(Commit::Replay(result.to_vec()))
+                        Ok(Commit::Replay)
                     } else {
                         Err("operation fingerprint conflict".into())
                     });
@@ -268,7 +268,10 @@ mod tests {
                     Commit::Applied
                 ));
             }
-            assert!(matches!(store.commit(change("a", 1)).await?, Commit::Replay(v) if v == [1]));
+            assert!(matches!(
+                store.commit(change("a", 1)).await?,
+                Commit::Replay
+            ));
             {
                 let txn = store.db.begin_read().map_err(err)?;
                 let sessions = txn.open_table(SESSIONS).map_err(err)?;
@@ -301,7 +304,8 @@ mod tests {
         assert!(store.commit(conflict).await.is_err());
         let mut retry = change("a", 2);
         retry.op.as_mut().unwrap().fingerprint = [1; 32];
-        assert!(matches!(store.commit(retry).await?, Commit::Replay(v) if v == [1]));
+        assert!(matches!(store.commit(retry).await?, Commit::Replay));
+        assert_eq!(store.receipt("s", "a")?, Some(([1; 32], vec![1])));
         assert_eq!(store.index()?, [vec![1]]);
         assert_eq!(store.read("s", 1, 2, 2)?, [(2, vec![1])]);
         assert_eq!(store.blobs(&[[1; 32]])?, [vec![1]]);

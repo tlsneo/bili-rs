@@ -869,7 +869,7 @@ impl Store {
             return tokio::spawn(async move {
                 match db.commit(change).await? {
                     Commit::Applied => (),
-                    Commit::Replay(_) => return Err("operation already committed".into()),
+                    Commit::Replay => return Err("operation already committed".into()),
                 }
                 let key = meta.key.clone();
                 store.index.write().await.insert(key.clone(), meta);
@@ -2586,7 +2586,7 @@ impl Store {
                     meta: serde_json::to_vec(&meta).map_err(|e| e.to_string())?,
                     ..Default::default()
                 };
-                if let Commit::Replay(_) = db.commit(change).await? {
+                if let Commit::Replay = db.commit(change).await? {
                     return Ok(());
                 }
             }

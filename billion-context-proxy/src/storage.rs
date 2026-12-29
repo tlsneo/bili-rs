@@ -37,7 +37,7 @@ pub struct Change {
 
 pub enum Commit {
     Applied,
-    Replay(Vec<u8>),
+    Replay,
 }
 
 pub trait Storage: Send + Sync {
