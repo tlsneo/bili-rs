@@ -31,7 +31,12 @@ fn err(e: impl std::fmt::Display) -> String {
 
 impl RedbStore {
     pub fn open(path: &Path) -> Result<Self> {
-        Self::from_db(Database::create(path).map_err(err)?)
+        // redb also caches freshly written blob pages, outside the session LRU.
+        let db = Database::builder()
+            .set_cache_size(32 * 1024 * 1024)
+            .create(path)
+            .map_err(err)?;
+        Self::from_db(db)
     }
 
     pub(crate) fn from_db(db: Database) -> Result<Self> {
