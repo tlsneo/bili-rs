@@ -168,6 +168,67 @@ mod tests {
     use super::*;
 
     #[tokio::test]
+    async fn latest_prompt_calibrates_pi_status_and_the_next_turn() {
+        let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let store = Store::with_dir(dir.clone()).await;
+        let turn = |id: &str, cursor, messages| Turn {
+            conversation_id: "s".into(),
+            operation_id: id.into(),
+            context_limit: 272_000,
+            model: "local".into(),
+            cursor,
+            messages,
+        };
+        let first = vec![Message::text("a", Role::User, "x".repeat(40))];
+        let second = vec![
+            Message::text("b", Role::Assistant, "x".repeat(80)),
+            Message::text("c", Role::User, "x".repeat(52)),
+        ];
+        let cursor = |turn, parent: &str| {
+            Some(Cursor {
+                turn,
+                parent: parent.into(),
+            })
+        };
+        for (request, input, cached) in [
+            (turn("1", None, first), 13_619, 0),
+            (turn("2", cursor(1, "a"), second), 77, 13_619),
+        ] {
+            let usage = Usage {
+                input,
+                cached,
+                output: 100,
+                context: (input + cached) as u32,
+            };
+            store.pi_turn(request).await.unwrap().unwrap();
+            store
+                .record_usage("s", Some("local"), usage, None)
+                .await
+                .unwrap();
+        }
+        drop(store);
+        let store = Store::with_dir(dir.clone()).await;
+        let status = store.tool("s", 272_000, "acp_status", &json!({})).await.0;
+        assert!(
+            status.contains("13,696 / 272,000 tokens (5% used)"),
+            "{status}"
+        );
+        let totals = store.tool("s", 272_000, "acp_cache", &json!({})).await.0;
+        assert!(totals.contains("27315 input tokens (including 13619 cached)"));
+
+        let more = vec![Message::text("d", Role::Assistant, "x".repeat(4_000))];
+        store
+            .pi_turn(turn("3", cursor(2, "c"), more))
+            .await
+            .unwrap()
+            .unwrap();
+        let status = store.tool("s", 272_000, "acp_status", &json!({})).await.0;
+        assert!(status.contains("Estimated · Context: 14,696 / 272,000"));
+        drop(store);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
     async fn restart_replays_only_the_last_view_and_rejects_a_stale_parent() {
         let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
         let request = |id: &str, cursor| Turn {

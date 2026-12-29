@@ -1241,6 +1241,22 @@ impl Store {
             .map(|artifacts| apply_existing_stubs(&mut view, artifacts, &self.prune_policy))
             .unwrap_or(0);
         let assembled_projection = estimate_messages_tokens(&view);
+        // Pi omits system and tool definitions. Carry only the gap from the last
+        // prompt, not its whole token count: the active view may have shrunk.
+        let pi = entry.protocol == "pi";
+        let fixed_overhead_estimate = if pi {
+            let reported = entry.context_usage.take();
+            entry.context_source = "estimate";
+            if model.is_some() && model != entry.model {
+                0
+            } else if let (Some(total), Some(body)) = (reported, entry.last_projection_estimate) {
+                total.saturating_sub(body)
+            } else {
+                entry.fixed_overhead_estimate.unwrap_or_default()
+            }
+        } else {
+            fixed_overhead_estimate
+        };
         let effective_current = assembled_projection.saturating_add(fixed_overhead_estimate);
         let decision = if force_prune && self.artifacts.is_some() {
             crate::prune::TriggerDecision {
@@ -1309,14 +1325,19 @@ impl Store {
             entry.metrics.nudge_ignored += 1;
             entry.nudge_ignored_counted = true;
         }
+        let decision_tokens = if pi {
+            effective_after
+        } else {
+            projection_after
+        };
         let input = TurnInput {
             messages: &view,
-            token_count: projection_after,
+            token_count: decision_tokens,
             render: RenderStrategy::TextOnly,
             now,
         };
         // Pi supplies stable ids. Identical prose in two entries is not a resend.
-        let turn = if entry.history.replace && entry.protocol != "pi" {
+        let turn = if entry.history.replace && !pi {
             entry.session.process_turn(input)
         } else {
             entry.session.process_active_turn(input)
@@ -1423,7 +1444,7 @@ impl Store {
             warnings: turn.warnings,
             pruned_ids,
             prune: Some(report_for_return),
-            decision_tokens: projection_after,
+            decision_tokens,
             raw_input_estimate,
             assembled_projection_estimate: assembled_projection,
             effective_projection_estimate: effective_after,
@@ -2471,22 +2492,25 @@ impl Store {
             },
             "acp_cache" if entry.protocol == "pi" => (
                 format!(
-                    "{} response(s): {} input tokens, {} cached, {} output.",
-                    entry.cache_samples,
+                    "Session totals: {} input tokens (including {} cached), {} output. Responses: {}.",
                     entry.context_tokens_total,
                     entry.cached_tokens,
-                    entry.output_tokens
+                    entry.output_tokens,
+                    entry.cache_samples
                 ),
                 Some("success"),
                 None,
             ),
             "acp_status" | "status" | "acp_cache" => {
                 let status = entry.session.status();
-                (
-                    tool::render_status(&status, entry.tokens as usize, &entry.ranges),
-                    Some("success"),
-                    None,
-                )
+                let (source, tokens) = match (entry.protocol.as_str(), entry.context_usage) {
+                    ("pi", Some(actual)) => ("Last prompt · ", actual),
+                    ("pi", None) => ("Estimated · ", entry.tokens),
+                    _ => ("", entry.tokens),
+                };
+                let mut text = tool::render_status(&status, tokens as usize, &entry.ranges);
+                text.insert_str(0, source);
+                (text, Some("success"), None)
             }
             "artifact_info" | "artifact.info" => {
                 let result =

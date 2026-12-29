@@ -1,5 +1,9 @@
 # Changelog
 
+## Pi extension and proxy 0.2.1
+
+- Fix `/acp` using message text alone despite Pi reporting prompt usage. Show the latest prompt separately from session totals and use its overhead to estimate pressure on the next turn.
+
 ## Pi extension and proxy 0.2.0
 
 - Bundle the Pi extension and its Rust engine for macOS ARM64, Linux x86_64 and Linux ARM64. Install the extracted directory with `pi install ./bili-rs-pi`.
