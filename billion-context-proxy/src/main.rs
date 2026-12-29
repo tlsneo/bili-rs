@@ -217,6 +217,12 @@ struct AppState {
     allow_private_upstreams: bool,
 }
 
+impl axum::extract::FromRef<Arc<AppState>> for session_store::Store {
+    fn from_ref(state: &Arc<AppState>) -> Self {
+        state.sessions.clone()
+    }
+}
+
 #[derive(Clone)]
 struct UpstreamFailure {
     count: u64,
@@ -1670,7 +1676,7 @@ async fn manifest_handler(State(state): State<Arc<AppState>>) -> Response {
 }
 
 async fn plugin_tool_handler(
-    State(state): State<Arc<AppState>>,
+    State(sessions): State<session_store::Store>,
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
@@ -1702,8 +1708,7 @@ async fn plugin_tool_handler(
     // (refs/folds/token counters cleared), which makes every ref the nudge just
     // offered an `unknown_ref`. Prefer the limit this conversation was last
     // prepared with; only fall back to the header/default for an unseen key.
-    let limit = state
-        .sessions
+    let limit = sessions
         .context_limit_of(&key)
         .await
         .unwrap_or_else(|| context_limit(&headers));
@@ -1713,7 +1718,7 @@ async fn plugin_tool_handler(
     // prose apology, which the host accepted as a delivered result. The gate
     // answers with a non-2xx status and `ok: false` instead, so the call reads
     // as failed at the only place the model can see it.
-    let artifacts_available = state.sessions.artifact_store().is_some();
+    let artifacts_available = sessions.artifact_store().is_some();
     let canonical = match tool_runner::check(tool, &args, artifacts_available) {
         Ok(canonical) => canonical,
         Err(refusal) => {
@@ -1736,9 +1741,8 @@ async fn plugin_tool_handler(
     // the match arms do not, so a call the gate approved would land in the
     // `[unknown tool]` fallback and report `refused`.
     let call_id = parsed.get("toolCallId").and_then(Value::as_str);
-    let external = external_summary(&state, &key, canonical, &args).await;
-    let (text, outcome, blocks) = state
-        .sessions
+    let external = external_summary(&sessions, &key, canonical, &args).await;
+    let (text, outcome, blocks) = sessions
         .dispatch(&key, limit, canonical, &args, call_id, external)
         .await;
     if matches!(outcome, Some("storage_error" | "conflict")) {
@@ -1778,7 +1782,7 @@ async fn plugin_tool_handler(
 /// the model's own summary keeps a fold landable when the cheap model is down,
 /// which is the difference from the Node proxy documented in §2.8.
 async fn external_summary(
-    state: &Arc<AppState>,
+    sessions: &session_store::Store,
     key: &str,
     tool_name: &str,
     args: &Value,
@@ -1787,7 +1791,7 @@ async fn external_summary(
         return None;
     }
     let chain = external_summary_chain()?;
-    let (version, inputs) = state.sessions.range_inputs(key, args).await?;
+    let (version, inputs) = sessions.range_inputs(key, args).await?;
     if inputs.is_empty() {
         return None;
     }
@@ -2046,14 +2050,14 @@ async fn maybe_background_speculation(
 }
 
 async fn plugin_status_handler(
-    State(state): State<Arc<AppState>>,
+    State(sessions): State<session_store::Store>,
     Query(query): Query<HashMap<String, String>>,
 ) -> Response {
     if let Some(conversation) = query
         .get("conversationId")
         .filter(|value| !value.trim().is_empty())
     {
-        match state.sessions.status_json(conversation).await {
+        match sessions.status_json(conversation).await {
             Some(status) => return axum::Json(with_summary_budget_limits(status)).into_response(),
             None if query.get("fallback").map(String::as_str) != Some("latest") => {
                 return (
@@ -2066,7 +2070,7 @@ async fn plugin_status_handler(
         }
     }
     axum::Json(with_summary_budget_limits(
-        state.sessions.latest_status_json().await.unwrap_or_else(
+        sessions.latest_status_json().await.unwrap_or_else(
             || json!({"ok": true, "phase": "pre-first-request", "blocks": [], "viaFallback": true}),
         ),
     ))
