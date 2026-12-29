@@ -6,7 +6,7 @@
 //! id. By default `rust-sessions/sessions.db` stores the kernel state and
 //! host counters together so a restart resumes folds and refs.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -163,6 +163,7 @@ fn hex_prefix(bytes: &[u8], take: usize) -> String {
 /// the fallback path needs no boundary parsing from a model.
 #[derive(Clone, Debug)]
 pub struct FallbackPlan {
+    requests: u64,
     /// `"pressure"` when the window is over the high-pressure line,
     /// `"ignored_nudge"` when two armed nudges went unanswered.
     pub reason: &'static str,
@@ -536,9 +537,11 @@ pub struct Entry {
     summary_budget: SummaryBudgetUsage,
 }
 
+type Slot = Arc<Mutex<Option<Entry>>>;
+
 #[derive(Clone)]
 pub struct Store {
-    inner: Arc<Mutex<HashMap<String, Entry>>>,
+    inner: Arc<Mutex<HashMap<String, Slot>>>,
     index: Arc<RwLock<HashMap<String, SnapshotMeta>>>,
     db: Option<Arc<crate::db::Db>>,
     dir: Option<Arc<PathBuf>>,
@@ -910,6 +913,13 @@ impl Store {
     /// the database failed the old JSON files remain the fallback, keeping a
     /// broken database from silently losing sessions.
     async fn persist(&self, key: &str, entry: &Entry) {
+        if self.dir.is_none() {
+            self.index
+                .write()
+                .await
+                .insert(key.to_owned(), Self::meta_from_entry(key, entry));
+            return;
+        }
         let snapshot = Persisted {
             version: SNAPSHOT_VERSION,
             key: key.to_string(),
@@ -1114,8 +1124,12 @@ impl Store {
     pub async fn artifact_protection(&self) -> ArtifactProtection {
         let mut protection = ArtifactProtection::complete();
         {
-            let inner = self.inner.lock().await;
-            for entry in inner.values() {
+            let slots: Vec<_> = self.inner.lock().await.values().cloned().collect();
+            for slot in slots {
+                let guard = slot.lock().await;
+                let Some(entry) = guard.as_ref() else {
+                    continue;
+                };
                 Self::protect_messages(&entry.last_messages, &mut protection);
                 // A folded span's archive is addressed by block id, so it is
                 // usually absent from `last_messages`; keep it alive explicitly.
@@ -1246,19 +1260,27 @@ impl Store {
         self.cleanup_artifacts(now_ms(), DEFAULT_RETENTION_MS).await
     }
 
-    /// Materialize an indexed conversation on first use. The heavy kernel
-    /// state is loaded only when a request or a panel query touches the key.
-    async fn ensure_loaded(&self, key: &str) {
-        let mut guard = self.inner.lock().await;
-        if guard.contains_key(key) {
-            return;
+    // Only handle lookup is global. First load, projection and commit share the same session lock.
+    async fn lock_session(&self, key: &str) -> tokio::sync::OwnedMutexGuard<Option<Entry>> {
+        let slot = self
+            .inner
+            .lock()
+            .await
+            .entry(key.to_owned())
+            .or_default()
+            .clone();
+        let mut guard = slot.lock_owned().await;
+        if guard.is_none() && self.index.read().await.contains_key(key) {
+            *guard = self.load_entry(key).await;
         }
-        if !self.index.read().await.contains_key(key) {
-            return;
+        guard
+    }
+
+    async fn existing(&self, key: &str) -> tokio::sync::OwnedMutexGuard<Option<Entry>> {
+        if !self.has(key).await {
+            return Slot::default().lock_owned().await;
         }
-        if let Some(entry) = self.load_entry(key).await {
-            guard.insert(key.to_string(), entry);
-        }
+        self.lock_session(key).await
     }
 
     async fn load_entry(&self, key: &str) -> Option<Entry> {
@@ -1355,13 +1377,8 @@ impl Store {
         context_limit: u32,
         f: impl FnOnce(&mut Entry) -> T,
     ) -> T {
-        let mut guard = self.inner.lock().await;
-        if !guard.contains_key(key)
-            && let Some(entry) = self.load_entry(key).await
-        {
-            guard.insert(key.to_string(), entry);
-        }
-        let entry = guard.entry(key.to_string()).or_insert_with(|| Entry {
+        let mut guard = self.lock_session(key).await;
+        let entry = guard.get_or_insert_with(|| Entry {
             session: self.new_session(context_limit),
             context_limit,
             tokens: 0,
@@ -1528,112 +1545,84 @@ impl Store {
         model: Option<String>,
         force_prune: bool,
     ) -> Prepared {
-        let now = now_ms();
-        self.ensure_loaded(key).await;
-        let (
-            protect_ids,
-            preserve_recent_messages,
-            preserve_recent_tokens,
-            requests,
-            last_prune_requests,
-            last_prune_tokens,
-            _last_projection_estimate,
-            _last_raw_input_estimate,
-        ) = {
-            let guard = self.inner.lock().await;
-            match guard.get(key) {
-                Some(entry) => {
-                    let mut protect = HashSet::new();
-                    for block in &entry.session.state().blocks {
-                        if block.active || block.restored_inline {
-                            for id in &block.effective {
-                                protect.insert(id.base().to_string());
-                            }
-                        }
-                    }
-                    (
-                        protect,
-                        entry.session.config().preserve_recent_messages,
-                        entry.session.config().preserve_recent_tokens,
-                        entry.requests,
-                        entry.last_prune_requests,
-                        entry.last_prune_tokens,
-                        entry.last_projection_estimate,
-                        entry.last_raw_input_estimate,
-                    )
-                }
-                None => (HashSet::new(), 3, 5_000, 0, None, None, None, None),
-            }
-        };
-
-        // The host may resend the original, unpruned conversation. Re-apply
-        // already stored stubs first; this is request assembly, not a new prune.
-        // A raw estimate alone must never make a previously-pruned conversation
-        // look unpruned again.
-        let mut view = messages.to_vec();
-        let reapplied = self
-            .artifacts
-            .as_ref()
-            .map(|artifacts| apply_existing_stubs(&mut view, artifacts, &self.prune_policy))
-            .unwrap_or(0);
-        let assembled_projection = estimate_messages_tokens(&view);
-        let effective_current = assembled_projection.saturating_add(fixed_overhead_estimate);
-        let decision = if force_prune && self.artifacts.is_some() {
-            crate::prune::TriggerDecision {
-                triggered: true,
-                reason: "manual_test",
-                high_watermark: 0,
-                growth_tokens: 0,
-                cooldown_hit: false,
-                growth_bypass: false,
-                cooldown_blocked: false,
-            }
-        } else if self.artifacts.is_some() {
-            should_trigger_decision(
-                effective_current,
-                context_limit,
-                requests.saturating_add(1),
-                last_prune_requests,
-                last_prune_tokens,
-                &self.prune_policy,
-            )
-        } else {
-            crate::prune::TriggerDecision {
-                triggered: false,
-                reason: "no_artifact_store",
-                high_watermark: 0,
-                growth_tokens: 0,
-                cooldown_hit: false,
-                growth_bypass: false,
-                cooldown_blocked: false,
-            }
-        };
-
-        let mut report = PruneReport::default();
-        if decision.triggered {
-            report = prune_tool_results(
-                &mut view,
-                effective_current,
-                context_limit,
-                &protect_ids,
-                preserve_recent_messages,
-                preserve_recent_tokens,
-                self.artifacts.as_ref(),
-                &self.prune_policy,
-                key,
-            );
-        }
-        if !report.triggered && decision.triggered {
-            report.reason = decision.reason.to_string();
-        }
-        let raw_messages = messages.to_vec();
-        let pruned_ids = report.pruned_ids.clone();
-        let report_for_return = report.clone();
-        let projection_after = estimate_messages_tokens(&view);
-        let effective_after = projection_after.saturating_add(fixed_overhead_estimate);
-        let prune_succeeded = report.pruned_items > 0;
-
         self.with_entry(key, context_limit, |entry| {
+            let now = now_ms();
+
+            // The host may resend the original, unpruned conversation. Re-apply
+            // already stored stubs first; this is request assembly, not a new prune.
+            // A raw estimate alone must never make a previously-pruned conversation
+            // look unpruned again.
+            let mut view = messages.to_vec();
+            let reapplied = self
+                .artifacts
+                .as_ref()
+                .map(|artifacts| apply_existing_stubs(&mut view, artifacts, &self.prune_policy))
+                .unwrap_or(0);
+            let assembled_projection = estimate_messages_tokens(&view);
+            let effective_current = assembled_projection.saturating_add(fixed_overhead_estimate);
+            let decision = if force_prune && self.artifacts.is_some() {
+                crate::prune::TriggerDecision {
+                    triggered: true,
+                    reason: "manual_test",
+                    high_watermark: 0,
+                    growth_tokens: 0,
+                    cooldown_hit: false,
+                    growth_bypass: false,
+                    cooldown_blocked: false,
+                }
+            } else if self.artifacts.is_some() {
+                should_trigger_decision(
+                    effective_current,
+                    context_limit,
+                    entry.requests.saturating_add(1),
+                    entry.last_prune_requests,
+                    entry.last_prune_tokens,
+                    &self.prune_policy,
+                )
+            } else {
+                crate::prune::TriggerDecision {
+                    triggered: false,
+                    reason: "no_artifact_store",
+                    high_watermark: 0,
+                    growth_tokens: 0,
+                    cooldown_hit: false,
+                    growth_bypass: false,
+                    cooldown_blocked: false,
+                }
+            };
+
+            let mut report = PruneReport::default();
+            if decision.triggered {
+                let protect_ids = entry
+                    .session
+                    .state()
+                    .blocks
+                    .iter()
+                    .filter(|b| b.active || b.restored_inline)
+                    .flat_map(|b| b.effective.iter().map(|id| id.base().to_owned()))
+                    .collect();
+                report = prune_tool_results(
+                    &mut view,
+                    effective_current,
+                    context_limit,
+                    &protect_ids,
+                    entry.session.config().preserve_recent_messages,
+                    entry.session.config().preserve_recent_tokens,
+                    self.artifacts.as_ref(),
+                    &self.prune_policy,
+                    key,
+                );
+            }
+            if !report.triggered && decision.triggered {
+                report.reason = decision.reason.to_string();
+            }
+            let raw_messages = messages.to_vec();
+            let pruned_ids = report.pruned_ids.clone();
+            let report_for_return = report.clone();
+            let projection_after = estimate_messages_tokens(&view);
+            let effective_after = projection_after.saturating_add(fixed_overhead_estimate);
+            let prune_succeeded = report.pruned_items > 0;
+
             if entry.nudge_pending && !entry.nudge_ignored_counted {
                 entry.metrics.nudge_ignored += 1;
                 entry.nudge_ignored_counted = true;
@@ -1765,8 +1754,8 @@ impl Store {
     /// so the next projection re-injects only when the kernel wants it again.
     #[allow(dead_code, reason = "lifecycle helper retained for host integrations")]
     pub async fn clear_nudge(&self, key: &str) {
-        let mut guard = self.inner.lock().await;
-        if let Some(entry) = guard.get_mut(key) {
+        let mut guard = self.existing(key).await;
+        if let Some(entry) = guard.as_mut() {
             entry.last_nudge = None;
             entry.nudge_pending = false;
             entry.nudge_ignored_counted = false;
@@ -1781,9 +1770,7 @@ impl Store {
     /// foldable the fold-before-refuse attempt would abort on `no_chain` or an
     /// empty input list and only add a summarizer round trip to the refusal.
     pub async fn has_foldable_ranges(&self, key: &str) -> bool {
-        self.ensure_loaded(key).await;
-        let guard = self.inner.lock().await;
-        guard.get(key).is_some_and(|entry| {
+        self.existing(key).await.as_ref().is_some_and(|entry| {
             !entry.ranges.is_empty() && !entry.fallback_in_flight && !entry.speculation_in_flight
         })
     }
@@ -1795,9 +1782,8 @@ impl Store {
     /// growth-window gate; the caller must finish with `apply_fallback` or
     /// `abort_fallback`, otherwise the range stays blocked until restart.
     pub async fn fallback_plan(&self, key: &str) -> Option<FallbackPlan> {
-        self.ensure_loaded(key).await;
-        let mut guard = self.inner.lock().await;
-        let entry = guard.get_mut(key)?;
+        let mut guard = self.existing(key).await;
+        let entry = guard.as_mut()?;
         if entry.fallback_in_flight
             || entry.speculation_in_flight
             || entry.requests == 0
@@ -1847,7 +1833,11 @@ impl Store {
         entry.metrics.fallback_attempts += 1;
         entry.metrics.fallback_last_reason = reason.to_string();
         self.persist(key, entry).await;
-        Some(FallbackPlan { reason, ranges })
+        Some(FallbackPlan {
+            reason,
+            ranges,
+            requests: entry.requests,
+        })
     }
 
     /// Slice text for the planned ranges, shaped for the summarizer chain.
@@ -1856,9 +1846,8 @@ impl Store {
         key: &str,
         plan: &FallbackPlan,
     ) -> Vec<crate::summarizer::RangeInput> {
-        self.ensure_loaded(key).await;
-        let guard = self.inner.lock().await;
-        let Some(entry) = guard.get(key) else {
+        let guard = self.existing(key).await;
+        let Some(entry) = guard.as_ref() else {
             return Vec::new();
         };
         let mut inputs = Vec::new();
@@ -1892,6 +1881,7 @@ impl Store {
                 return None;
             }
             entry.fallback_in_flight = false;
+            if plan.requests != entry.requests { return None; }
             let mut ranges = plan.ranges.clone();
             for (range, summary) in ranges.iter_mut().zip(summaries.iter()) {
                 range.summary = summary.clone();
@@ -1983,8 +1973,8 @@ impl Store {
     /// The chain produced nothing (unconfigured, timeout, 5xx): release the
     /// in-flight marker, count the failure, leave the projection untouched.
     pub async fn abort_fallback(&self, key: &str, reason: &str) {
-        let mut guard = self.inner.lock().await;
-        let Some(entry) = guard.get_mut(key) else {
+        let mut guard = self.existing(key).await;
+        let Some(entry) = guard.as_mut() else {
             return;
         };
         if !entry.fallback_in_flight {
@@ -2004,9 +1994,8 @@ impl Store {
     /// summaries to distill); it is marked in flight so a second request cannot
     /// open a competing plan while the summarizer runs.
     pub async fn speculation_plan(&self, key: &str) -> Option<SpeculationPlan> {
-        self.ensure_loaded(key).await;
-        let mut guard = self.inner.lock().await;
-        let entry = guard.get_mut(key)?;
+        let mut guard = self.existing(key).await;
+        let entry = guard.as_mut()?;
         if entry.speculation_in_flight || entry.fold_in_flight || entry.requests == 0 {
             return None;
         }
@@ -2050,8 +2039,8 @@ impl Store {
     /// timeout, empty output). Release the marker so the next band window can
     /// try again; the abandoned attempt counts as discarded, not adopted.
     pub async fn abort_speculation(&self, key: &str, _reason: &str) {
-        let mut guard = self.inner.lock().await;
-        let Some(entry) = guard.get_mut(key) else {
+        let mut guard = self.existing(key).await;
+        let Some(entry) = guard.as_mut() else {
             return;
         };
         if !entry.speculation_in_flight {
@@ -2076,9 +2065,8 @@ impl Store {
         max_calls: u64,
         max_speculation_calls: u64,
     ) -> Result<(), String> {
-        self.ensure_loaded(key).await;
-        let mut guard = self.inner.lock().await;
-        let Some(entry) = guard.get_mut(key) else {
+        let mut guard = self.existing(key).await;
+        let Some(entry) = guard.as_mut() else {
             return Err("unknown conversation".to_string());
         };
         let refusal = if speculative {
@@ -2129,8 +2117,8 @@ impl Store {
         speculative: bool,
         batch: &crate::summarizer::SummaryBatch,
     ) {
-        let mut guard = self.inner.lock().await;
-        let Some(entry) = guard.get_mut(key) else {
+        let mut guard = self.existing(key).await;
+        let Some(entry) = guard.as_mut() else {
             return;
         };
         let extra = batch.calls.saturating_sub(1);
@@ -2816,8 +2804,8 @@ impl Store {
     /// Record which wire and upstream this conversation is being served on,
     /// for the dashboard's session list.
     pub async fn set_meta(&self, key: &str, protocol: &str, upstream: &str) {
-        let mut guard = self.inner.lock().await;
-        if let Some(entry) = guard.get_mut(key) {
+        let mut guard = self.existing(key).await;
+        if let Some(entry) = guard.as_mut() {
             if !protocol.is_empty() {
                 entry.protocol = protocol.to_string();
             }
@@ -2830,8 +2818,8 @@ impl Store {
     /// Add one upstream response's billing numbers to the conversation totals.
     /// Only called at end of stream, so one response adds exactly once.
     pub async fn record_usage(&self, key: &str, request_model: Option<&str>, usage: Usage) {
-        let mut guard = self.inner.lock().await;
-        let Some(entry) = guard.get_mut(key) else {
+        let mut guard = self.existing(key).await;
+        let Some(entry) = guard.as_mut() else {
             return;
         };
         entry.input_tokens += usage.input;
@@ -3039,21 +3027,18 @@ impl Store {
         if let Some(rows) = self.session_rows_from_db().await {
             return rows;
         }
-        let index = self.index.read().await.clone();
-        let guard = self.inner.lock().await;
-        let mut sessions: Vec<Value> = Vec::new();
-        for (key, meta) in index.iter() {
-            if let Some(entry) = guard.get(key) {
-                sessions.push(Self::row_from_entry(key, entry));
-            } else {
-                sessions.push(Self::row_from_meta(meta));
+        let mut index = self.index.read().await.clone();
+        let slots = self.inner.lock().await.clone();
+        let mut sessions = Vec::new();
+        for (key, slot) in slots {
+            if let Ok(guard) = slot.try_lock()
+                && let Some(entry) = guard.as_ref()
+            {
+                index.remove(&key);
+                sessions.push(Self::row_from_entry(&key, entry));
             }
         }
-        for (key, entry) in guard.iter() {
-            if !index.contains_key(key) {
-                sessions.push(Self::row_from_entry(key, entry));
-            }
-        }
+        sessions.extend(index.values().map(Self::row_from_meta));
         sessions
             .sort_by_key(|session| std::cmp::Reverse(session["lastSeen"].as_u64().unwrap_or(0)));
         sessions
@@ -3182,9 +3167,8 @@ impl Store {
         &self,
         key: &str,
     ) -> Option<crate::dsh_compaction::AuthoredCheckpoint> {
-        self.ensure_loaded(key).await;
-        let guard = self.inner.lock().await;
-        let entry = guard.get(key)?;
+        let guard = self.existing(key).await;
+        let entry = guard.as_ref()?;
         let status = entry.session.status();
         let mut blocks = Vec::new();
         for number in 1..=status.blocks {
@@ -3227,9 +3211,8 @@ impl Store {
         key: &str,
         args: &Value,
     ) -> Vec<crate::summarizer::RangeInput> {
-        self.ensure_loaded(key).await;
-        let guard = self.inner.lock().await;
-        let Some(entry) = guard.get(key) else {
+        let guard = self.existing(key).await;
+        let Some(entry) = guard.as_ref() else {
             return Vec::new();
         };
         let ranges = match tool::parse_compress(&normalize_compress_args(args)) {
@@ -3252,11 +3235,7 @@ impl Store {
     }
 
     pub async fn status_json(&self, key: &str) -> Option<Value> {
-        self.ensure_loaded(key).await;
-        let mut body = {
-            let guard = self.inner.lock().await;
-            guard.get(key).map(|entry| status_body(key, entry))?
-        };
+        let mut body = status_body(key, self.existing(key).await.as_ref()?);
         if let Some(artifacts) = &self.artifacts
             && let Ok(value) = serde_json::to_value(artifacts.stats())
             && let Some(object) = body.as_object_mut()
@@ -3277,20 +3256,8 @@ impl Store {
                 .max_by_key(|(_, meta)| meta.last_seen)
                 .map(|(key, _)| key.clone())
         };
-        let latest_key = match indexed_key {
-            Some(key) => key,
-            None => {
-                let inner = self.inner.lock().await;
-                inner
-                    .iter()
-                    .max_by_key(|(_, entry)| entry.last_seen)
-                    .map(|(key, _)| key.clone())?
-            }
-        };
-        self.ensure_loaded(&latest_key).await;
-        let guard = self.inner.lock().await;
-        let entry = guard.get(&latest_key)?;
-        let mut body = status_body(&latest_key, entry);
+        let latest_key = indexed_key?;
+        let mut body = self.status_json(&latest_key).await?;
         if let Some(object) = body.as_object_mut() {
             object.insert("viaFallback".into(), Value::Bool(true));
         }
@@ -3317,9 +3284,10 @@ impl Store {
     /// all reset) — every `mNNNNN` the nudge just printed then becomes
     /// `unknown_ref`. Callers must reuse the stored limit instead.
     pub async fn context_limit_of(&self, key: &str) -> Option<u32> {
-        self.ensure_loaded(key).await;
-        let guard = self.inner.lock().await;
-        guard.get(key).map(|entry| entry.context_limit)
+        self.existing(key)
+            .await
+            .as_ref()
+            .map(|entry| entry.context_limit)
     }
 
     #[cfg(test)]
@@ -5376,8 +5344,8 @@ mod tests {
             .prepare("prune-key", 200_000, &messages, 1_000, None)
             .await;
         let reference_before = {
-            let guard = store.inner.lock().await;
-            let entry = guard.get("prune-key").expect("session");
+            let guard = store.existing("prune-key").await;
+            let entry = guard.as_ref().expect("session");
             entry
                 .session
                 .state()
@@ -5389,8 +5357,8 @@ mod tests {
             .await;
         assert_eq!(prepared.pruned_ids, vec!["m3".to_string()]);
         let reference_after = {
-            let guard = store.inner.lock().await;
-            let entry = guard.get("prune-key").expect("session");
+            let guard = store.existing("prune-key").await;
+            let entry = guard.as_ref().expect("session");
             entry
                 .session
                 .state()
@@ -5544,9 +5512,10 @@ mod tests {
     }
 
     async fn emergency_latched(store: &Store, key: &str) -> bool {
-        let guard = store.inner.lock().await;
-        guard
-            .get(key)
+        store
+            .existing(key)
+            .await
+            .as_ref()
             .is_some_and(|entry| !entry.session.state().nudge.truncate_latch.is_empty())
     }
 
@@ -6178,6 +6147,7 @@ mod tests {
                     "echo-auto",
                     8_000,
                     FallbackPlan {
+                        requests: 0,
                         reason: "pressure",
                         ranges: Vec::new(),
                     },
