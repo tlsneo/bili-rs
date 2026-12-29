@@ -55,6 +55,7 @@ pub enum ViewMode {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct Range {
     pub start: MsgRef,
     pub end: MsgRef,

@@ -313,16 +313,7 @@ impl Session {
             pipeline::run(&self.pipeline, &mut io, &ctx);
         }
 
-        // What the model is about to see, keyed by id, so that folding can later
-        // say "this content now lives in a block" without a second lookup.
-        self.last_view = messages
-            .iter()
-            .map(|m| (m.id.clone(), m.fingerprint()))
-            .collect();
-        self.last_shapes = messages
-            .iter()
-            .map(|m| (m.id.clone(), Shape::of(m)))
-            .collect();
+        self.restore_view(&messages);
         // The protected zone is a property of the view the model is about to see,
         // not of the recommendation pass: `apply_compression` arrives on a later
         // call with ranges of its own choosing, and has to know which messages it
@@ -338,6 +329,18 @@ impl Session {
             truncation_skipped: effects.truncation_skipped,
             warnings: effects.warnings,
         }
+    }
+
+    /// Rebuild the fold-time tool pairing and identity indexes without advancing a turn.
+    pub fn restore_view(&mut self, messages: &[Message]) {
+        self.last_view = messages
+            .iter()
+            .map(|m| (m.id.clone(), m.fingerprint()))
+            .collect();
+        self.last_shapes = messages
+            .iter()
+            .map(|m| (m.id.clone(), Shape::of(m)))
+            .collect();
     }
 
     /// Keep the fingerprint index in step with what the host currently holds.

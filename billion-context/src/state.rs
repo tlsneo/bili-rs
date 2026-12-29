@@ -73,6 +73,13 @@ pub struct RefMap {
 }
 
 impl RefMap {
+    /// Restore an assigned number from a durable message index, including gaps.
+    pub fn restore(&mut self, id: MessageId, reference: MsgRef) {
+        self.cursor = self.cursor.max(reference.index() + 1);
+        self.by_ref.insert(reference, id.clone());
+        self.by_raw.insert(id, RefEntry::Assigned(reference));
+    }
+
     pub fn get(&self, id: &MessageId) -> Option<RefEntry> {
         self.by_raw.get(id).copied()
     }
@@ -294,6 +301,17 @@ mod tests {
         // Re-allocating an already-assigned id would be a caller bug; the map
         // would happily hand out a second number, so callers check first.
         assert_eq!(map.ref_of(&a).unwrap().index(), 1);
+    }
+
+    #[test]
+    fn restored_numbers_are_not_reused() {
+        let mut refs = RefMap::default();
+        let id = MessageId::new("last");
+        let r = MsgRef::new(42).unwrap();
+        refs.restore(id.clone(), r);
+        assert_eq!(refs.raw_of(r), Some(&id));
+        assert_eq!(refs.ref_of(&id), Some(r));
+        assert_eq!(refs.allocate(&MessageId::new("next")).unwrap().index(), 43);
     }
 
     #[test]

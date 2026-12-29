@@ -559,7 +559,7 @@ impl Message {
     /// Content fingerprint, used to recognise a resent original under a new id.
     /// FNV-1a: no dependency, and stability across runs matters more than
     /// collision resistance here.
-    pub(crate) fn fingerprint(&self) -> u64 {
+    pub fn fingerprint(&self) -> u64 {
         const SEED: u64 = 0xcbf2_9ce4_8422_2325;
         fn feed(mut h: u64, bytes: &[u8]) -> u64 {
             for &b in bytes {
