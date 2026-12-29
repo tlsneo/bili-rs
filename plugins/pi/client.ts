@@ -1,0 +1,84 @@
+import { spawn } from "node:child_process";
+import { existsSync } from "node:fs";
+import { Agent, request } from "node:http";
+import { homedir } from "node:os";
+import { join } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
+import { fileURLToPath } from "node:url";
+
+function executable() {
+  const local = fileURLToPath(new URL("../../target/release/billion-context-proxy", import.meta.url));
+  return process.env.BILI_RS_BIN || (existsSync(local) ? local : "billion-context-proxy");
+}
+
+// Only replay transport failures. A refusal from the engine is a real response.
+function disconnected(error: unknown) {
+  return error instanceof Error && "code" in error &&
+    ["ENOENT", "ECONNREFUSED", "ECONNRESET", "EPIPE"].includes(String(error.code));
+}
+
+export class Client {
+  private agent = new Agent({ keepAlive: true });
+  private socketPath = join(process.env.XDG_STATE_HOME || join(homedir(), ".local/state"), "bili-rs/pi.sock");
+  private starting?: Promise<void>;
+
+  close() {
+    this.agent.destroy();
+  }
+
+  private send<T>(endpoint: string, body?: string): Promise<T> {
+    return new Promise((resolve, reject) => {
+      const req = request({
+        agent: this.agent,
+        socketPath: this.socketPath,
+        method: body === undefined ? "GET" : "POST",
+        path: `/__bili/plugin/${endpoint}`,
+        headers: { "content-type": "application/json" },
+      }, (res) => {
+        let text = "";
+        res.setEncoding("utf8");
+        res.on("data", chunk => { text += chunk; });
+        res.on("error", reject);
+        res.on("end", () => {
+          if (res.statusCode !== 200) return reject(new Error(`HTTP ${res.statusCode}: ${text}`));
+          try { resolve(JSON.parse(text)); } catch (error) { reject(error); }
+        });
+      });
+      req.on("error", reject);
+      req.end(body);
+    });
+  }
+
+  private async start() {
+    const child = spawn(executable(), ["pi"], { detached: true, stdio: "ignore" });
+    let failed: Error | undefined;
+    child.on("error", error => { failed = error; });
+    child.unref();
+    // Another Pi can win the startup race. Readiness belongs to the socket, not our pid.
+    const deadline = Date.now() + 10_000;
+    while (Date.now() < deadline) {
+      await delay(40);
+      if (failed) throw failed;
+      try {
+        await this.send("manifest");
+        return;
+      } catch (error) {
+        if (!disconnected(error)) throw error;
+        if (child.exitCode) break;
+      }
+    }
+    throw new Error(`Cannot start Rust engine. Run '${executable()} pi' to inspect startup errors.`);
+  }
+
+  async call<T>(endpoint: string, data?: unknown): Promise<T> {
+    const body = JSON.stringify(data);
+    try {
+      return await this.send<T>(endpoint, body);
+    } catch (error) {
+      if (!disconnected(error)) throw error;
+      this.starting ??= this.start().finally(() => { this.starting = undefined; });
+      await this.starting;
+      return this.send<T>(endpoint, body);
+    }
+  }
+}
