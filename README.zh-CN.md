@@ -1,30 +1,55 @@
-# billion-context-rs
+# bili-rs · Pi 长会话上下文管理
 
-[![crates.io](https://img.shields.io/crates/v/billion-context.svg)](https://crates.io/crates/billion-context)
-[![docs.rs](https://docs.rs/billion-context/badge.svg)](https://docs.rs/billion-context)
-[![license](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+[English](README.md) · **简体中文** · [下载](https://github.com/tlsneo/bili-rs/releases) · [Pi 使用指南](plugins/pi/README.md) · [性能实测](docs/rust-session-performance-results.md) · [MIT](LICENSE)
 
-[English](README.md) · **简体中文**
+**bili-rs 帮助 Pi 编程助手减少每轮重复发送的历史消息，需要时还能找回原文。** 它由一个 Pi 扩展和一个本地 Rust 引擎组成。Pi 仍然负责调用模型、保存原始对话，扩展只调整每轮发给模型的上下文。
 
-[Pi 插件安装与使用](plugins/pi/README.md) · [Rust 会话性能实测](docs/rust-session-performance-results.md) · [实施方案](docs/rust-session-performance-plan.md) · [架构决策](docs/adr/0001-pi-local-context-engine.md)
+比如，排查一次构建失败读了几千行日志。修好后，模型可以把这段排查过程折叠成「失败原因、改了什么、如何验证」。接下来写功能时，不必每轮再发整份日志。后来要核对某条报错，可以只展开那一段，继续在同一个会话里工作。
 
-[`ranxianglei/billion-context`](https://github.com/ranxianglei/billion-context) 的核心机制（引用分配、折叠、3 层 LSM、nudge 节奏、跨回合去重）用 Rust 重写，供任意 Rust 程序嵌入使用。
+## 解决了什么问题？
 
-原项目是 TypeScript 的 ACP 代理，内核（`kernel/`，npm 包 `acp-kernel`）是框架无关的压缩引擎。这里移植内核，不移植代理和 Web 控制台；`billion-context-proxy` 是可选的 Rust 宿主，把内核接成转发、插件和管理面。
+| 使用 Pi 时遇到的问题 | bili-rs 的做法 |
+| --- | --- |
+| 文件、日志和工具输出挤占上下文窗口 | Rust 提醒哪些范围适合折叠，当前模型决定是否折叠并撰写摘要。引擎校验后，用摘要替代已完成的部分，给当前任务留出空间。 |
+| 摘要漏掉了关键细节 | 模型可用 `search_context` 搜索活动摘要，再用 `decompress` 让指定段落的原文从下一轮起重新出现。折叠不会改写 Pi 的原始记录。 |
+| 发给模型的内容变短了，本地仍在反复处理整段历史 | 首次同步后，正常追加时扩展只向 Rust 发送新增消息。引擎单独保存每条消息，更新用量时不重写整个会话。 |
+| 旧会话越积越多，占用内存和磁盘 | 引擎将相同正文去重、压缩后保存在本地。缓存超出预算时，优先释放空闲会话占用的内存，需要时再从磁盘读取。 |
+| 同一项目同时跑多个 Agent，担心串会话或互相阻塞 | 多个 Pi 共享一个本地 Rust 进程，按 Pi 的 Session ID 隔离上下文。同一会话按序处理，不同会话可以并行；目录相同也不会合并历史。 |
+
+## 安装到 Pi
+
+先安装 Pi。如果正在使用原版 `billion-context`，请先停用它。从 [GitHub Releases](https://github.com/tlsneo/bili-rs/releases) 下载 macOS ARM64、Linux x86_64 或 Linux ARM64 对应的 `.tar.gz`，解压后在上级目录执行：
+
+```sh
+pi install ./bili-rs-pi
+```
+
+保留解压目录，重启 Pi，发一条消息后输入 `/acp` 查看上下文、折叠和用量。发行包内置 Rust 引擎，首次使用自动启动。无需编译，也无需更换模型服务。见[源码安装与配置](plugins/pi/README.md)。
+
+## 长会话的本地开销
+
+在 Apple M2 Max 上使用合成数据复测，保持活动窗口规模相同：
+
+- **增量写入**：已折叠 200 条和 10 万条历史时，Rust 追加一条消息并落盘的 P95 分别为 **5.06 ms** 和 **6.16 ms**。64 个会话并发追加时，大小两组的 P95 均低于 **24 ms**。
+- **空闲内存**：另一次 HTTP 压测中，320 个会话用相同正文完整重发 12 轮，优化前后 Rust 代理的空闲 RSS 从 **1,085.6 MiB 降至 84.6 MiB**。
+
+这些是 Rust 端的测量，不是 Pi 的端到端延迟或内存上限。Pi 在调用扩展前仍可能复制历史；重开会话、编辑历史或切换分支时也需要重新核对。详见[测试方法与边界](docs/rust-session-performance-results.md)。
+
+## 给 Rust 开发者
+
+本仓库基于 [`MoRanYue/billion-context-rs`](https://github.com/MoRanYue/billion-context-rs)，沿用 [`ranxianglei/billion-context`](https://github.com/ranxianglei/billion-context) 的消息引用、分层折叠和压缩提醒机制。这里重点改进了 Pi 接入、增量存储和多会话并发。下文介绍可单独嵌入的 Rust 内核，工具接口与 Pi 扩展有所不同。
 
 ```
 billion-context/               纯引擎：消息 → 引用 → 折叠 → 恢复，零 IO、零异步、零 unsafe
-billion-context-wire/          协议层：Anthropic / OpenAI 的 wire types，与 IR 无损互转
+billion-context-wire/          协议层：Anthropic / OpenAI 的请求与响应类型
 billion-context-tool/          工具层：把折叠/恢复包装成模型可直接调用的 tool
 billion-context-proxy/         可选 axum 宿主：/bili 转发、插件 API、管理端点、Pi 本地服务
 plugins/pi/                    单独安装的 Pi 扩展，通过 Unix Domain Socket 同步上下文
 ```
 
-默认构建**零依赖**（`serde` 与真分词器都是可选 feature），无 `unsafe`（`#![forbid(unsafe_code)]`），全部同步。
+只有 [`billion-context` 内核](billion-context/README.md) 的默认构建是零依赖、同步且禁止 `unsafe` 的。`serde` 与分词器是可选功能。
 
-> 英文简介见 [`billion-context/README.md`](billion-context/README.md) —— crates.io 上展示的就是它。
->
-> Pi 用户从 [GitHub Releases](https://github.com/tlsneo/bili-rs/releases) 下载内置 Rust 引擎的安装包，解压后执行 `pi install ./bili-rs-pi`，无需安装 Rust。[发布流程](RELEASING.md)。
+[架构决策](docs/adr/0001-pi-local-context-engine.md) · [实施方案](docs/rust-session-performance-plan.md) · [发布流程](RELEASING.md)
 
 ---
 
@@ -132,14 +157,16 @@ let applied = session.apply_compression(CompressRequest {
     now: now(),
 });
 
-// 3. 下一回合：原消息自动消失，编号保持不变
+// 3. 下一回合：模型看到摘要，原消息仍在 history 中，编号保持不变
 let turn = session.process_turn(TurnInput { messages: &history, .. });
 
-// 4. 模型要看摘要原文（它引用了 b3）
+// 4. 按消息编号查找覆盖它的摘要和范围，不返回原消息
 let hits = session.retrieve(&[MsgRef::new(12).unwrap()]);
 
-// 5. 或者反过来，撤销一次折叠
-session.decompress(&[BlockId::new(3)]);
+// 5. 需要原文时，撤销对应的折叠，下一轮再从 history 投影
+if let Some(hit) = hits.first() {
+    session.decompress(&[hit.block]);
+}
 ```
 
 ### 谁来改写消息数组：`ViewMode`
@@ -216,12 +243,12 @@ reconcile-live-ids → assign-refs → sync-blocks → prune → ccr-store
 
 ## 四、接进 agent 循环（`billion-context-tool`）
 
-模型看不到你的 `Session`，它只看到两个工具。
+模型看不到你的 `Session`。独立的 `billion-context-tool` 提供五个工具定义，宿主负责执行。
 
 ```rust
 use billion_context_tool::{definitions, parse_compress, parse_retrieve, render_compress, render_retrieval};
 
-// 1. 注册工具（两个 JSON schema，直接丢给 provider）
+// 1. 注册工具（把 JSON schema 交给 provider）
 let tools = definitions();
 
 // 2. 模型调了 acp_compress
@@ -474,7 +501,7 @@ assert_eq!(calls, results, "a range must take a call and its result together");
 
 ---
 
-## 八、还没做的
+## 八、哪些功能不在独立内核中？
 
 - **异步适配**：`Engine` 已经是宿主驱动的，包一层 `async` 是薄胶水，没必要进内核。
 - **TS 版的 cache ledger**（前缀缓存账本）：属于代理层的观测逻辑，不属于压缩内核。`billion-context-wire` 里只保留了它依赖的"保序序列化"。

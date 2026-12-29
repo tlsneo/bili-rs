@@ -1,28 +1,55 @@
-# billion-context-rs
+# bili-rs · Context management for long Pi sessions
 
-[![crates.io](https://img.shields.io/crates/v/billion-context.svg)](https://crates.io/crates/billion-context)
-[![docs.rs](https://docs.rs/billion-context/badge.svg)](https://docs.rs/billion-context)
-[![license](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+**English** · [简体中文](README.zh-CN.md) · [Download](https://github.com/tlsneo/bili-rs/releases) · [Pi guide](plugins/pi/README.md) · [Benchmarks](docs/rust-session-performance-results.md) · [MIT](LICENSE)
 
-**English** · [简体中文](README.zh-CN.md) · [Pi extension](plugins/pi/README.md)
+**bili-rs helps the Pi coding agent send less history to the model without losing access to the original messages.** A Pi extension and a local Rust engine manage the context for each request. Pi still calls your model provider and keeps the original transcript.
 
-A Rust rewrite of the core mechanism in [`ranxianglei/billion-context`](https://github.com/ranxianglei/billion-context) — ref assignment, folding, the 3-tier LSM, nudge cadence, cross-turn reconciliation — for embedding in any Rust program.
+Suppose you read thousands of lines of logs to fix a broken build. Once the build passes, the model can replace that investigation with a short summary of the cause, the fix and how to verify it. Later turns no longer need the entire log. If you need the exact error message again, the model can bring back just that part of the conversation.
 
-The original is a TypeScript ACP proxy. Its kernel (`kernel/`, npm package `acp-kernel`) is a framework-agnostic compression engine, and that is what was ported. The proxy and the web console were not; `billion-context-proxy` is an optional Rust host that wires the kernel into a forwarding, plugin and admin surface.
+## What problems does it solve?
+
+| When using Pi | How bili-rs helps |
+| --- | --- |
+| Files, logs and tool output crowd out the current task. | Rust suggests ranges to fold. The current model chooses completed work to summarize and writes the summary. The engine checks the range before replacing it in the model's view. |
+| A summary leaves out a detail you need later. | The model can search active summaries with `search_context` and call `decompress` to restore a specific block's messages on the next turn. Folding never rewrites Pi's transcript. |
+| Requests get shorter, but local work still grows with the transcript. | After the initial sync, the extension normally sends only new messages to Rust. The engine stores messages individually, so updating usage never rewrites the entire session. |
+| Old sessions take up memory and disk space. | The engine deduplicates and compresses message bodies on disk. When the cache exceeds its budget, it evicts idle sessions first and reloads them on demand. |
+| Several agents work in the same directory. | Pi instances share one local Rust process. Each Pi session ID has its own history and ordered updates. Different sessions can run in parallel, even in the same worktree. |
+
+## Install in Pi
+
+Install Pi first. If you use the original `billion-context` extension, disable it before installing this one. Download the `.tar.gz` for macOS ARM64, Linux x86_64 or Linux ARM64 from [GitHub Releases](https://github.com/tlsneo/bili-rs/releases). Extract it and run this from the parent directory:
+
+```sh
+pi install ./bili-rs-pi
+```
+
+Keep the extracted directory in place. Restart Pi, send a message and run `/acp` to see context usage, folds and token counts. The bundled Rust engine starts automatically. No Rust toolchain or provider changes required. See [source installation and configuration](plugins/pi/README.md).
+
+## Local performance
+
+On an Apple M2 Max with synthetic data and comparable active windows:
+
+- **Durable appends:** With 200 versus 100,000 messages already folded, Rust took **5.06 ms** versus **6.16 ms** at P95 to append and commit one message. With 64 concurrent sessions, both the large and small session groups stayed below **24 ms** at P95.
+- **Idle memory:** In a separate HTTP test, 320 sessions resent identical full payloads for 12 rounds. The Rust proxy's idle RSS dropped from **1,085.6 MiB to 84.6 MiB** after optimization.
+
+These measurements cover Rust, not end-to-end Pi latency or a memory limit. Pi can still copy history before calling the extension. Reopening a session, editing history or switching branches can require a full sync. See [methodology and limitations](docs/rust-session-performance-results.md).
+
+## For Rust developers
+
+This repository builds on [`MoRanYue/billion-context-rs`](https://github.com/MoRanYue/billion-context-rs) and retains message references, tiered folding and compression reminders from [`ranxianglei/billion-context`](https://github.com/ranxianglei/billion-context). This fork focuses on Pi integration, incremental storage and concurrent sessions. The rest of this README covers the standalone Rust kernel, whose tool interface differs from the Pi extension's.
 
 ```
 billion-context/        pure engine: message → ref → fold → recover. No IO, no async, no unsafe
-billion-context-wire/   protocol layer: Anthropic / OpenAI wire types, lossless to the IR
+billion-context-wire/   protocol layer: Anthropic / OpenAI request and response types
 billion-context-tool/   tool layer: folding, retrieval, search and status as tools a model can call
 billion-context-proxy/  optional axum host: /bili forwarding, plugin API, admin routes, local Pi service
 plugins/pi/             standalone Pi extension, incremental sync over a Unix domain socket
 ```
 
-The default build has **zero dependencies** (`serde` and the real tokenizer are opt-in features), contains no `unsafe` (`#![forbid(unsafe_code)]`), and is fully synchronous.
+The [`billion-context` kernel](billion-context/README.md) alone is synchronous, forbids `unsafe` and has zero dependencies by default. `serde` and the tokenizer are opt-in features.
 
-> Want a shorter introduction? See [`billion-context/README.md`](billion-context/README.md) — that is what crates.io shows.
->
-> For Pi, download the [prebuilt extension and engine](https://github.com/tlsneo/bili-rs/releases), extract the archive and run `pi install ./bili-rs-pi`. No Rust toolchain required. See [release instructions](RELEASING.md).
+[Architecture](docs/adr/0001-pi-local-context-engine.md) · [Implementation plan](docs/rust-session-performance-plan.md) · [Release instructions](RELEASING.md)
 
 ---
 
@@ -130,14 +157,16 @@ let applied = session.apply_compression(CompressRequest {
     now: now(),
 });
 
-// 3. Next turn: the originals are gone, the numbers are unchanged.
+// 3. The model sees a summary. The originals remain in history with the same refs.
 let turn = session.process_turn(TurnInput { messages: &history, .. });
 
-// 4. The model wants the original behind a summary (it cited b3).
+// 4. Look up the summary and span covering a ref, not the raw messages.
 let hits = session.retrieve(&[MsgRef::new(12).unwrap()]);
 
-// 5. Or undo a fold entirely.
-session.decompress(&[BlockId::new(3)]);
+// 5. Undo the fold to show the originals from history on the next turn.
+if let Some(hit) = hits.first() {
+    session.decompress(&[hit.block]);
+}
 ```
 
 ### Who rewrites the message array: `ViewMode`
@@ -247,7 +276,7 @@ stay reachable — `decompress` the outer block and the inner ones come back,
 
 ## 4. Wiring into an agent loop (`billion-context-tool`)
 
-The model cannot see your `Session`. It sees five tools.
+The model cannot see your `Session`. The standalone `billion-context-tool` crate provides five tool definitions for the host to implement.
 
 ```rust
 use billion_context_tool::{definitions, parse_compress, render_compress};
@@ -275,7 +304,7 @@ if call.name == billion_context_tool::COMPRESS {
 | Tool | Purpose |
 | --- | --- |
 | `acp_compress` | Fold a span into a summary |
-| `acp_retrieve` | Read the original messages behind a ref |
+| `acp_retrieve` | Find the summary and span covering a message ref |
 | `acp_decompress` | Read one folded block's summary in full |
 | `acp_search` | Find which block covered a topic |
 | `acp_status` | How full the context is, and what is worth folding |
@@ -544,7 +573,7 @@ Two more things a host will meet as soon as it splits messages:
   hides every other piece of that original on the next turn. Name a split
   message however you like; keep one base per original.
 
-## 9. Not done
+## 9. What's outside the standalone kernel?
 
 - **Async adapters**: `Engine` is already host-driven, so wrapping it in `async` is thin glue and does not belong in the kernel.
 - **The TypeScript cache ledger** (prefix-cache accounting): that is proxy-layer observability, not compression. `billion-context-wire` keeps only the order-preserving serialization it depends on.
