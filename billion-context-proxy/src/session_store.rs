@@ -11,6 +11,7 @@ mod cache;
 mod io_test;
 mod records;
 use crate::storage::{Commit, Storage};
+use records::ViewSource;
 use tokio::sync::OwnedMutexGuard;
 
 use std::collections::HashMap;
@@ -829,9 +830,12 @@ impl Store {
         Ok(guard)
     }
 
-    // Tools and cursor appends have no wire transcript to borrow from.
-    async fn lock_session(&self, key: &str) -> Result<OwnedMutexGuard<Option<Entry>>, String> {
-        let mut guard = self.lock_entry(key).await?;
+    // Only folds, resets and cursor appends need the active bodies from disk.
+    async fn with_messages(
+        &self,
+        key: &str,
+        mut guard: OwnedMutexGuard<Option<Entry>>,
+    ) -> Result<OwnedMutexGuard<Option<Entry>>, String> {
         if let Some(entry) = guard.as_ref()
             && entry.last_messages.is_empty()
             && !entry.history.rows.is_empty()
@@ -849,11 +853,15 @@ impl Store {
         Ok(guard)
     }
 
+    async fn lock_session(&self, key: &str) -> Result<OwnedMutexGuard<Option<Entry>>, String> {
+        self.with_messages(key, self.lock_entry(key).await?).await
+    }
+
     async fn existing(&self, key: &str) -> tokio::sync::OwnedMutexGuard<Option<Entry>> {
         if !self.has(key).await {
             return Slot::default().lock_owned().await;
         }
-        self.lock_session(key).await.unwrap_or_else(|err| {
+        self.lock_entry(key).await.unwrap_or_else(|err| {
             eprintln!("session load failed for {key}: {err}");
             Slot::default().try_lock_owned().unwrap()
         })
@@ -895,7 +903,7 @@ impl Store {
                 }
                 let key = meta.key.clone();
                 store.index.write().await.insert(key.clone(), meta);
-                if entry.history.wire {
+                if entry.history.source != ViewSource::Cursor {
                     entry.last_messages = Vec::new();
                 }
                 let bytes = entry.cache_bytes();
@@ -1203,7 +1211,7 @@ impl Store {
                 .iter()
                 .zip(messages)
                 .all(|(row, message)| row.matches(message));
-        entry.history.wire = true;
+        entry.history.source = ViewSource::Wire;
         let active;
         let input = if verified {
             active = entry.verified_wire(messages);
@@ -1541,7 +1549,9 @@ impl Store {
         key: &str,
         plan: &FallbackPlan,
     ) -> Vec<crate::summarizer::RangeInput> {
-        let guard = self.existing(key).await;
+        let Ok(guard) = self.lock_session(key).await else {
+            return Vec::new();
+        };
         let Some(entry) = guard.as_ref() else {
             return Vec::new();
         };
@@ -1968,7 +1978,7 @@ impl Store {
     ) -> (String, Option<&'static str>, Option<u32>) {
         let now = now_ms();
         let artifacts = self.artifacts.clone();
-        let mut guard = match self.lock_session(key).await {
+        let mut guard = match self.lock_entry(key).await {
             Ok(guard) => guard,
             Err(e) => return (e, Some("storage_error"), None),
         };
@@ -2013,6 +2023,12 @@ impl Store {
                 }
                 Err(e) => return (e, Some("storage_error"), None),
             }
+        }
+        if write {
+            guard = match self.with_messages(key, guard).await {
+                Ok(guard) => guard,
+                Err(e) => return (e, Some("storage_error"), None),
+            };
         }
         let rewritten;
         let args = if let Some((version, batch)) = external {
@@ -2993,9 +3009,9 @@ impl Store {
         key: &str,
         args: &Value,
     ) -> Option<(u64, Vec<crate::summarizer::RangeInput>)> {
-        let guard = self.existing(key).await;
-        let entry = guard.as_ref()?;
         let ranges = tool::parse_compress(&normalize_compress_args(args)).ok()?;
+        let guard = self.lock_session(key).await.ok()?;
+        let entry = guard.as_ref()?;
         let mut inputs = Vec::new();
         for range in ranges {
             // Skipping one span would attach every later summary to the wrong range.
@@ -5950,7 +5966,13 @@ mod tests {
             Some("success")
         );
         assert_eq!(
-            store.existing("s").await.as_ref().unwrap().last_messages,
+            store
+                .lock_session("s")
+                .await
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .last_messages,
             messages
         );
         drop(store);
@@ -5991,7 +6013,7 @@ mod tests {
         store
             .tool("s", 200_000, "decompress", &json!({"blockId":"b1"}))
             .await;
-        let entry = store.existing("s").await;
+        let entry = store.lock_session("s").await.unwrap();
         let entry = entry.as_ref().unwrap();
         assert_eq!(&entry.last_messages[..messages.len()], messages);
         assert_eq!(&entry.last_messages[messages.len()..], delta);
@@ -6065,6 +6087,20 @@ mod tests {
                 "idle session retained the wire body"
             );
         }
+        drop(store);
+        let store = Store::with_dir(dir.clone()).await;
+        assert!(store.status_json("s").await.is_some());
+        assert_eq!(
+            store.tool("s", 200_000, "status", &json!({})).await.1,
+            Some("success")
+        );
+        {
+            let slot = store.lock_entry("s").await.unwrap();
+            assert!(
+                slot.as_ref().unwrap().last_messages.is_empty(),
+                "status reloaded bodies"
+            );
+        }
         let delta = [Message::text("next", Role::Assistant, "reply")];
         let (_, view) = store.append("s", 2, "first", "op", &delta).await.unwrap();
         let view = view.unwrap();
@@ -6092,7 +6128,13 @@ mod tests {
         assert!(store.inner.lock().await.slots.contains_key("a"));
         drop(held);
         assert_eq!(
-            store.existing("b").await.as_ref().unwrap().last_messages,
+            store
+                .lock_session("b")
+                .await
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .last_messages,
             messages
         );
         assert!(!store.inner.lock().await.slots.contains_key("a"));
@@ -6424,8 +6466,9 @@ mod tests {
         assert!(text.contains("fresh window reset"), "{text}");
         assert_eq!(
             &store
-                .existing("reset-live")
+                .lock_session("reset-live")
                 .await
+                .unwrap()
                 .as_ref()
                 .unwrap()
                 .last_messages[1..],

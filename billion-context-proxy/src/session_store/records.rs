@@ -35,6 +35,14 @@ fn flags(b: &Block) -> Flags {
     )
 }
 
+#[derive(Default, PartialEq)]
+pub(super) enum ViewSource {
+    #[default]
+    Cold,
+    Wire,
+    Cursor,
+}
+
 #[derive(Default)]
 pub(super) struct History {
     pub replace: bool,
@@ -42,7 +50,7 @@ pub(super) struct History {
     pub rows: Vec<MessageRecord>,
     // Full resends supply their own bodies. Keep only the positions of visible
     // originals and summary anchors; an unfolded transcript needs no map.
-    pub wire: bool,
+    pub source: ViewSource,
     pub visible: Option<Vec<(usize, Option<BlockId>)>>,
     cursor: u32,
     blocks: Vec<Flags>,
@@ -261,7 +269,7 @@ impl Entry {
         {
             return self.load_active(db);
         }
-        if !self.history.wire
+        if self.history.source == ViewSource::Cursor
             && let Some(positions) = &self.history.visible
         {
             self.last_messages = self.project_visible(&self.last_messages, positions);
@@ -342,8 +350,6 @@ impl Store {
         entry.session = self.new_session(entry.context_limit);
         *entry.session.state_mut() = state;
         entry.index_visible();
-        entry.load_active(db)?;
-        entry.session.restore_view(&entry.last_messages);
         if entry.fold_journal.iter().any(|j| j.phase != "end") {
             entry.metrics.fold_journal_recovered += 1;
         }
@@ -421,6 +427,11 @@ impl Entry {
                         .decode(&blobs.next().ok_or("missing active payload")?)?,
                 });
             }
+        }
+        // Warm turns already captured the exact shapes and fingerprints the model saw.
+        if self.history.source == ViewSource::Cold {
+            self.session.restore_view(&messages);
+            self.history.source = ViewSource::Wire;
         }
         self.last_messages = messages;
         Ok(())

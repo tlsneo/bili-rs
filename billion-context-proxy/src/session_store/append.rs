@@ -36,13 +36,13 @@ impl Store {
         id: &str,
         delta: &[Message],
     ) -> Result<(u64, Option<Prepared>)> {
-        let mut guard = self.lock_session(key).await?;
+        let guard = self.lock_entry(key).await?;
         let mut op = Op::new(format!("append:{id}"), &(version, parent, delta))?;
         if let Some(bytes) = self.replay(key, &op).await? {
             let ack = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
             return Ok((ack, None));
         }
-        let entry = guard.as_mut().ok_or("missing session; send full history")?;
+        let entry = guard.as_ref().ok_or("missing session; send full history")?;
         let tail = entry.history.rows.last().map(|r| r.message.id.as_str());
         if version != entry.version || tail != Some(parent) {
             return Err("append cursor changed; reconcile history".into());
@@ -56,8 +56,10 @@ impl Store {
         }
         let next = version + 1;
         op.result = next.to_string().into_bytes();
+        let mut guard = self.with_messages(key, guard).await?;
+        let entry = guard.as_mut().unwrap();
         entry.history.pending.op = Some(op);
-        entry.history.wire = false;
+        entry.history.source = ViewSource::Cursor;
         let messages = entry.extend_active(delta);
         let raw = entry
             .raw_input_estimate

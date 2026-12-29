@@ -69,16 +69,25 @@ async fn stalled_write_isolates_readers_and_failed_append_can_retry() {
     let messages = delta.clone();
     let write = tokio::spawn(async move { writer.append("a", 1, "first", "op", &messages).await });
     blocked.await.unwrap();
-    let read = tokio::time::timeout(Duration::from_secs(1), store.existing("b")).await;
+    let read = tokio::time::timeout(Duration::from_secs(1), store.lock_session("b")).await;
     drop(release);
-    assert_eq!(read.unwrap().as_ref().unwrap().last_messages, initial);
+    assert_eq!(
+        read.unwrap().unwrap().as_ref().unwrap().last_messages,
+        initial
+    );
     assert!(write.await.unwrap().is_err());
     assert_eq!(store.index.read().await["a"].version, 1);
     drop(store);
 
     let store = Store::with_dir(dir.clone()).await;
     assert_eq!(
-        store.existing("a").await.as_ref().unwrap().last_messages,
+        store
+            .lock_session("a")
+            .await
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .last_messages,
         initial
     );
     let (version, view) = store.append("a", 1, "first", "op", &delta).await.unwrap();
