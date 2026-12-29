@@ -861,7 +861,7 @@ async fn forward_handler(
                                 .and_then(|value| value.to_str().ok())
                                 .map(str::to_string)
                         });
-                    let key = conversation_key(&headers, &body);
+                    let key = conversation_key(&headers);
                     if !key.is_empty() {
                         usage_meta = Some((key, model));
                     }
@@ -1069,10 +1069,7 @@ async fn dsh_compaction_answer(
     }
 
     let config = config_path();
-    let key = parsed
-        .as_ref()
-        .map(|body| conversation_key(headers, body))
-        .unwrap_or_else(|| conversation_key(headers, &Value::Null));
+    let key = conversation_key(headers);
     let stream = parsed
         .as_ref()
         .and_then(|body| body.get("stream"))
@@ -1209,11 +1206,14 @@ async fn maybe_prepare(
             }),
         )
     };
+    let key = conversation_key(headers);
+    if key.is_empty() {
+        return Ok(unchanged());
+    }
     let Ok(mut body) = serde_json::from_slice::<Value>(&payload) else {
         return Ok(unchanged());
     };
-    let key = conversation_key(headers, &body);
-    if body.get("messages").and_then(Value::as_array).is_none() || key.is_empty() {
+    if body.get("messages").and_then(Value::as_array).is_none() {
         return Ok(unchanged());
     }
     let plugin_mode = headers.contains_key("x-bili-plugin");
@@ -1394,7 +1394,8 @@ fn rebuilt_len(body: &Value) -> usize {
         .unwrap_or(0)
 }
 
-fn conversation_key(headers: &HeaderMap, body: &Value) -> String {
+// A provider user_id can be shared by every conversation on the machine.
+fn conversation_key(headers: &HeaderMap) -> String {
     for name in [
         "x-bili-plugin-conversation",
         "x-conversation-id",
@@ -1408,12 +1409,7 @@ fn conversation_key(headers: &HeaderMap, body: &Value) -> String {
             }
         }
     }
-    body.get("metadata")
-        .and_then(|meta| meta.get("user_id"))
-        .and_then(Value::as_str)
-        .unwrap_or_default()
-        .trim()
-        .to_string()
+    String::new()
 }
 
 /// Phase 3.2: read `modelPolicies` from the proxy config for this model.
@@ -1693,7 +1689,7 @@ async fn plugin_tool_handler(
         .get("conversationId")
         .and_then(Value::as_str)
         .map(str::to_string)
-        .unwrap_or_else(|| conversation_key(&headers, &parsed));
+        .unwrap_or_else(|| conversation_key(&headers));
     if key.trim().is_empty() {
         return (
             StatusCode::BAD_REQUEST,
@@ -1879,7 +1875,7 @@ async fn maybe_auto_fallback(
     payload: &axum::body::Bytes,
 ) -> Option<String> {
     let body: Value = serde_json::from_slice(payload).ok()?;
-    let key = conversation_key(headers, &body);
+    let key = conversation_key(headers);
     let model = headers
         .get("x-bili-plugin-model")
         .and_then(|value| value.to_str().ok())
@@ -1981,7 +1977,7 @@ async fn maybe_background_speculation(
     let Ok(body) = serde_json::from_slice::<Value>(&payload) else {
         return;
     };
-    let key = conversation_key(&headers, &body);
+    let key = conversation_key(&headers);
     let model = headers
         .get("x-bili-plugin-model")
         .and_then(|value| value.to_str().ok())
