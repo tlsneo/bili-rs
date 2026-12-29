@@ -35,6 +35,8 @@ mod artifact;
 mod build_id;
 mod d1b_runner;
 mod db;
+mod redb_store;
+mod storage;
 mod dsh_compaction;
 mod openai;
 mod pricing;
