@@ -41,8 +41,6 @@ mod openai;
 mod pi;
 #[cfg(unix)]
 mod pi_server;
-#[cfg(unix)]
-use pi::router as pi_router;
 mod pricing;
 mod prune;
 mod redb_store;

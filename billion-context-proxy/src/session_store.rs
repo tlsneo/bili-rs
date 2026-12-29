@@ -667,7 +667,7 @@ impl Store {
             .unwrap_or_else(|err| panic!("cannot open session store {}: {err}", dir.display()))
     }
 
-    fn open(dir: &std::path::Path, prune_policy: PrunePolicy) -> Result<Self, String> {
+    pub(super) fn open(dir: &std::path::Path, prune_policy: PrunePolicy) -> Result<Self, String> {
         fs::create_dir_all(dir).map_err(|e| e.to_string())?;
         let db = crate::redb_store::RedbStore::open(&dir.join("sessions.redb"))?;
         let mut index = HashMap::new();

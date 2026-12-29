@@ -4,17 +4,25 @@ use axum::Json;
 use serde::Deserialize;
 use session_store::Store;
 
-pub async fn router() -> Router {
-    let sessions = Store::with_dir(sessions_dir().join("pi"))
-        .await
+pub fn router() -> io::Result<Router> {
+    use std::os::unix::fs::DirBuilderExt;
+
+    let dir = sessions_dir().join("pi");
+    // The database and tool archives contain private conversation text.
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&dir)?;
+    let sessions = Store::open(&dir, prune::PrunePolicy::from_env())
+        .map_err(io::Error::other)?
         .with_compress_settings(&startup_compress_settings());
-    Router::new()
+    Ok(Router::new()
         .route("/__bili/plugin/manifest", get(manifest))
         .route("/__bili/plugin/turn", post(turn))
         .route("/__bili/plugin/tool", post(plugin_tool_handler))
         .route("/__bili/plugin/status", get(plugin_status_handler))
         .route("/__bili/plugin/usage", post(usage))
-        .with_state(sessions)
+        .with_state(sessions))
 }
 
 async fn turn(

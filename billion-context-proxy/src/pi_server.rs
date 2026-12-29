@@ -26,7 +26,7 @@ pub async fn run() -> io::Result<()> {
         return Ok(());
     };
     let bound = path.symlink_metadata()?;
-    let app = super::pi_router().await.layer(DefaultBodyLimit::disable());
+    let app = super::pi::router()?.layer(DefaultBodyLimit::disable());
     let (clients, _) = watch::channel(());
     let accepted = Arc::new(Notify::new());
     let listener = PiListener {
