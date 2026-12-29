@@ -145,6 +145,7 @@ impl Node for SyncBlocks {
             // what keeps a stale carrier out of the next request.
             if !block.direct.iter().any(|id| present.contains(id.base())) {
                 block.active = false;
+                io.state.owners = None;
                 continue;
             }
             block.survived += 1;
@@ -209,12 +210,15 @@ impl Node for Prune {
         // `base#c0`, `base#r0` recorded whichever projection existed at fold
         // time, and the next turn may emit a different one. Comparing verbatim
         // would leave the sibling in the view as an unfolded original.
-        let covered: HashSet<String> = io
-            .state
-            .covered_ids()
-            .into_iter()
-            .map(|id| id.base().to_owned())
-            .collect();
+        let covered = io.state.owners.get_or_insert_with(|| {
+            let mut owners = HashMap::new();
+            for b in io.state.blocks.iter().filter(|b| b.active) {
+                for id in &b.effective {
+                    owners.entry(id.base().to_owned()).or_insert(b.id);
+                }
+            }
+            owners
+        });
         if covered.is_empty() {
             return;
         }
@@ -225,35 +229,23 @@ impl Node for Prune {
         // exactly that.
         let first_user = io.messages.iter().position(|m| m.role == Role::User);
 
-        // Folded content is indexed here, at the moment it disappears. Indexing
-        // every live message instead would conflate two messages that happen to
-        // carry identical text.
-        for (i, m) in io.messages.iter().enumerate() {
-            if Some(i) == first_user || !covered.contains(m.id.base()) {
-                continue;
-            }
-            io.state.content_index.insert(m.fingerprint(), m.id.clone());
-        }
-
-        // Which block owns each covered original, the carrier for each block,
-        // and where that carrier goes: at the head of the span it replaces.
-        let mut owner: HashMap<String, crate::ids::BlockId> = HashMap::new();
+        // Place each carrier at the head of the span it replaces.
         let mut order: Vec<crate::ids::BlockId> = Vec::new();
         let mut carriers: HashMap<crate::ids::BlockId, Message> = HashMap::new();
         for block in io.state.blocks.iter().filter(|b| b.active) {
             order.push(block.id);
             carriers.insert(block.id, summary_message(block));
-            for id in block.direct.iter().chain(block.effective.iter()) {
-                owner.entry(id.base().to_owned()).or_insert(block.id);
-            }
         }
 
         let mut anchor: HashMap<crate::ids::BlockId, usize> = HashMap::new();
         for (i, m) in io.messages.iter().enumerate() {
-            if Some(i) == first_user || !covered.contains(m.id.base()) {
+            if Some(i) == first_user {
                 continue;
             }
-            if let Some(block) = owner.get(m.id.base()) {
+            if let Some(block) = covered.get(m.id.base()) {
+                if ctx.reconcile {
+                    io.state.content_index.insert(m.fingerprint(), m.id.clone());
+                }
                 anchor.entry(*block).or_insert(i);
             }
         }
@@ -273,7 +265,7 @@ impl Node for Prune {
                 }
                 next += 1;
             }
-            if Some(i) == first_user || !covered.contains(message.id.base()) {
+            if Some(i) == first_user || !covered.contains_key(message.id.base()) {
                 out.push(message.clone());
             }
         }
@@ -316,9 +308,9 @@ impl Node for Prune {
 
         // Keep the fingerprint index tight: only still-folded content can be
         // resent as an original.
-        io.state
-            .content_index
-            .retain(|_, id| covered.contains(id.base()));
+        if ctx.reconcile {
+            io.state.content_index.retain(|_, id| covered.contains_key(id.base()));
+        }
     }
 }
 

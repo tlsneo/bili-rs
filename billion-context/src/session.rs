@@ -249,6 +249,7 @@ impl Session {
     }
 
     pub fn state_mut(&mut self) -> &mut State {
+        self.state.owners = None;
         &mut self.state
     }
 
@@ -290,8 +291,18 @@ impl Session {
     // -- the turn ----------------------------------------------------------
 
     pub fn process_turn(&mut self, input: TurnInput<'_>) -> Turn {
+        self.sync_content_index(input.messages);
+        self.project(input, self.reconcile && self.view == ViewMode::Send)
+    }
+
+    /// For a verified append only: supply all visible messages and one original
+    /// anchor per active block. Fresh ids must not be reconciled by content.
+    pub fn process_active_turn(&mut self, input: TurnInput<'_>) -> Turn {
+        self.project(input, false)
+    }
+
+    fn project(&mut self, input: TurnInput<'_>, reconcile: bool) -> Turn {
         let mut messages = input.messages.to_vec();
-        self.sync_content_index(&messages);
 
         let mut effects = Effects::default();
         {
@@ -302,7 +313,7 @@ impl Session {
                 token_count: input.token_count,
                 render: input.render,
                 view: self.view,
-                reconcile: self.reconcile && self.view == ViewMode::Send,
+                reconcile,
                 now: input.now,
             };
             let mut io = NodeIo {
@@ -696,6 +707,7 @@ impl Session {
             }),
             compress_call_id: call_id.map(str::to_owned),
         };
+        self.state.owners = None;
         self.state.blocks.push(block);
         for b in &absorbed {
             if let Some(block) = self.state.blocks.iter_mut().find(|x| &x.id == b) {
@@ -913,6 +925,7 @@ impl Session {
             if block.active && ids.contains(&block.id) {
                 block.active = false;
                 block.restored_inline = true;
+                self.state.owners = None;
                 messages += block.effective.len();
                 restored.push(block.id);
             }

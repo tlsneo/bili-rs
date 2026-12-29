@@ -197,6 +197,9 @@ pub struct NudgeState {
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct State {
     pub blocks: Vec<Block>,
+    /// Derived once per change to block membership, never part of a snapshot.
+    #[cfg_attr(feature = "serde", serde(skip))]
+    pub(crate) owners: Option<HashMap<String, BlockId>>,
     pub refs: RefMap,
     /// First-render token count per ref, written once and read forever so the
     /// rendered `<acp tokens=...>` tags never churn and bust the prefix cache.
@@ -265,6 +268,9 @@ impl State {
     /// transcript as an unfolded original.
     pub fn is_covered(&self, id: &MessageId) -> bool {
         let base = id.base();
+        if let Some(owners) = &self.owners {
+            return owners.contains_key(base);
+        }
         self.active_blocks()
             .any(|b| b.effective.iter().any(|c| c.base() == base))
     }
