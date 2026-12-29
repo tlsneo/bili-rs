@@ -458,6 +458,14 @@ pub struct SummaryBudgetUsage {
     pub last_refusal: Option<String>,
 }
 
+#[derive(Default)]
+pub struct Route {
+    pub model: Option<String>,
+    pub protocol: &'static str,
+    pub upstream: String,
+    pub policy: Option<ModelPolicy>,
+}
+
 fn empty_session() -> Session {
     Session::new(Config::new(crate::DEFAULT_CONTEXT_LIMIT))
 }
@@ -1039,9 +1047,19 @@ impl Store {
         overhead: u32,
         model: Option<String>,
     ) -> Prepared {
-        self.try_prepare(key, limit, messages, raw, overhead, model)
-            .await
-            .unwrap()
+        self.try_prepare(
+            key,
+            limit,
+            messages,
+            raw,
+            overhead,
+            Route {
+                model,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap()
     }
 
     pub async fn try_prepare(
@@ -1051,7 +1069,7 @@ impl Store {
         messages: &[billion_context::Message],
         raw_input_estimate: u32,
         fixed_overhead_estimate: u32,
-        model: Option<String>,
+        route: Route,
     ) -> Result<Prepared, String> {
         self.prepare_inner(
             key,
@@ -1059,7 +1077,7 @@ impl Store {
             messages,
             raw_input_estimate,
             fixed_overhead_estimate,
-            model,
+            route,
             false,
         )
         .await
@@ -1084,7 +1102,10 @@ impl Store {
             messages,
             raw_input_estimate,
             fixed_overhead_estimate,
-            model,
+            Route {
+                model,
+                ..Default::default()
+            },
             true,
         )
         .await
@@ -1102,11 +1123,27 @@ impl Store {
         messages: &[billion_context::Message],
         raw_input_estimate: u32,
         fixed_overhead_estimate: u32,
-        model: Option<String>,
+        route: Route,
         force_prune: bool,
     ) -> Result<Prepared, String> {
         let mut guard = self.begin(key, context_limit).await?;
         let entry = guard.as_mut().unwrap();
+        let Route {
+            model,
+            protocol,
+            upstream,
+            policy,
+        } = route;
+        if !protocol.is_empty() {
+            entry.protocol = protocol.to_owned();
+        }
+        if !upstream.is_empty() {
+            entry.upstream = upstream;
+        }
+        if let Some(policy) = policy {
+            entry.min_compress_range = policy.min_compress_range.or(entry.min_compress_range);
+            entry.max_summary_length = policy.max_summary_length.or(entry.max_summary_length);
+        }
         // A wire resend has no trusted cursor: check the complete prefix before
         // reusing an active window. An edit goes through full reconciliation.
         let prefix = entry.history.rows.len();
@@ -1860,28 +1897,6 @@ impl Store {
         }).await
     }
 
-    /// Phase 3.2: apply the routed model's policy to this conversation's entry.
-    /// Only `Some` fields are written, so an entry keeps defaults for anything
-    /// the policy does not name; the window itself is enforced by `with_entry`
-    /// (a changed limit rebuilds the kernel session).
-    pub async fn apply_model_policy(&self, key: &str, context_limit: u32, policy: &ModelPolicy) {
-        if policy.context_window.is_none()
-            && policy.min_compress_range.is_none()
-            && policy.max_summary_length.is_none()
-        {
-            return;
-        }
-        self.with_entry(key, context_limit, |entry| {
-            if let Some(min) = policy.min_compress_range {
-                entry.min_compress_range = Some(min);
-            }
-            if let Some(max) = policy.max_summary_length {
-                entry.max_summary_length = Some(max);
-            }
-        })
-        .await;
-    }
-
     pub async fn tool(
         &self,
         key: &str,
@@ -2478,20 +2493,6 @@ impl Store {
             return (e, Some("storage_error"), None);
         }
         result
-    }
-
-    /// Record which wire and upstream this conversation is being served on,
-    /// for the dashboard's session list.
-    pub async fn set_meta(&self, key: &str, protocol: &str, upstream: &str) {
-        let mut guard = self.existing(key).await;
-        if let Some(entry) = guard.as_mut() {
-            if !protocol.is_empty() {
-                entry.protocol = protocol.to_string();
-            }
-            if !upstream.is_empty() {
-                entry.upstream = upstream.to_string();
-            }
-        }
     }
 
     /// Add one upstream response's billing numbers to the conversation totals.
@@ -6345,21 +6346,26 @@ mod tests {
     async fn model_policy_compress_knobs_reach_the_compress_path() {
         let (store, dir) = archive_test_store().await;
         let messages = six_long_messages();
-        store
-            .prepare("policy-live", 200_000, &messages, 30_000, None)
-            .await;
         // A policy raising the minimum makes a span that normally folds refuse.
+        let policy = ModelPolicy {
+            context_window: Some(300_000),
+            min_compress_range: Some(500_000),
+            max_summary_length: Some(9_000),
+        };
         store
-            .apply_model_policy(
+            .try_prepare(
                 "policy-live",
                 200_000,
-                &ModelPolicy {
-                    context_window: Some(300_000),
-                    min_compress_range: Some(500_000),
-                    max_summary_length: Some(9_000),
+                &messages,
+                30_000,
+                0,
+                Route {
+                    policy: Some(policy),
+                    ..Default::default()
                 },
             )
-            .await;
+            .await
+            .unwrap();
         let (text, outcome, _) = store
             .tool(
                 "policy-live",

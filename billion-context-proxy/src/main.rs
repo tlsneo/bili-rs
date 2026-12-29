@@ -1229,6 +1229,12 @@ async fn maybe_prepare(
     // Phase 3.2: header (plugin wire) > `modelPolicies` > default 200k.
     let context_limit = context_limit_for(headers, model.as_deref());
     let openai_wire = target.contains("/chat/completions");
+    let route = session_store::Route {
+        protocol: if openai_wire { "openai" } else { "anthropic" },
+        upstream: upstream_base(target),
+        policy: policy_for(model.as_deref()),
+        model: model.clone(),
+    };
     let artifacts_available = state.sessions.artifact_store().is_some();
     if openai_wire {
         let raw_input = openai::estimate_message_tokens(&body) as u32;
@@ -1247,20 +1253,9 @@ async fn maybe_prepare(
                 &converted.messages,
                 raw_input,
                 fixed_overhead,
-                model.clone(),
+                route,
             )
             .await?;
-        // Phase 3.2: the routed model's policy also owns the compress knobs.
-        if let Some(policy) = policy_for(model.as_deref()) {
-            state
-                .sessions
-                .apply_model_policy(&key, context_limit, &policy)
-                .await;
-        }
-        state
-            .sessions
-            .set_meta(&key, "openai", &upstream_base(target))
-            .await;
         let rebuilt = openai::from_core(&prepared.messages, &converted.sidecar);
         body["messages"] = Value::Array(rebuilt);
         openai::inject_standing_instructions(&mut body);
@@ -1310,7 +1305,6 @@ async fn maybe_prepare(
             return Ok(unchanged());
         }
     };
-    let routed_model = model.clone();
     let prepared = state
         .sessions
         .try_prepare(
@@ -1319,25 +1313,14 @@ async fn maybe_prepare(
             &converted.messages,
             raw_input,
             fixed_overhead,
-            model,
+            route,
         )
         .await?;
-    // Phase 3.2: apply the routed model's compress knobs to this conversation.
-    if let Some(policy) = policy_for(routed_model.as_deref()) {
-        state
-            .sessions
-            .apply_model_policy(&key, context_limit, &policy)
-            .await;
-    }
     // A pruned tool result must be rendered from its stable preview, not from
     // the original raw block kept for image/error round-trips.
     for id in &prepared.pruned_ids {
         converted.sidecar.raw_blocks.remove(id);
     }
-    state
-        .sessions
-        .set_meta(&key, "anthropic", &upstream_base(target))
-        .await;
     let mut rebuilt = anthropic::from_core(&prepared.messages, &converted.sidecar);
     anthropic::attach_cache_breakpoint(&mut rebuilt);
     body["messages"] = Value::Array(rebuilt);
