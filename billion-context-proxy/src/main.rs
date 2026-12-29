@@ -4,8 +4,8 @@
 //! Chat Completions / Anthropic Messages into the billion-context kernel,
 //! returns the folded projection, and relays streaming SSE bodies unchanged.
 //! Publishes the plugin manifest/tool/status surface plus a lightweight admin
-//! panel, and writes the `proxy-origin` / `instances/<id>.json` markers in the
-//! Node layout so a native launcher can discover a live instance.
+//! panel, and writes `proxy-origin` / `instances/<id>.json` markers in the
+//! Rust state directory, separate from the Node proxy.
 
 #![recursion_limit = "256"]
 
@@ -344,14 +344,13 @@ fn home_dir() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("."))
 }
 
+const APP_DIR: &str = "bili-rs";
+
 fn state_dir() -> PathBuf {
-    if let Some(v) = env_str("XDG_STATE_HOME") {
-        return Path::new(&v).join("billion-context");
-    }
-    home_dir()
-        .join(".local")
-        .join("state")
-        .join("billion-context")
+    let base = env_str("XDG_STATE_HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| home_dir().join(".local").join("state"));
+    base.join(APP_DIR)
 }
 
 fn config_path() -> PathBuf {
@@ -361,7 +360,7 @@ fn config_path() -> PathBuf {
     let base = env_str("XDG_CONFIG_HOME")
         .map(PathBuf::from)
         .unwrap_or_else(|| home_dir().join(".config"));
-    base.join("billion-context").join("billion-context.json")
+    base.join(APP_DIR).join("config.json")
 }
 
 /// Resolve the D1b credential binding from the fixed allowlist and verify the
@@ -396,13 +395,10 @@ fn atomic_write_text(path: &Path, text: &str) -> io::Result<()> {
 }
 
 fn data_dir() -> PathBuf {
-    if let Some(v) = env_str("XDG_DATA_HOME") {
-        return Path::new(&v).join("billion-context");
-    }
-    home_dir()
-        .join(".local")
-        .join("share")
-        .join("billion-context")
+    let base = env_str("XDG_DATA_HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| home_dir().join(".local").join("share"));
+    base.join(APP_DIR)
 }
 
 fn sessions_dir() -> PathBuf {
@@ -1429,7 +1425,7 @@ fn conversation_key(headers: &HeaderMap, body: &Value) -> String {
         .unwrap_or_else(|| "wire-default".to_string())
 }
 
-/// Phase 3.2: read `modelPolicies` from billion-context.json for this model.
+/// Phase 3.2: read `modelPolicies` from the proxy config for this model.
 /// Only consulted for fields the wire does not carry itself, so the plugin
 /// path (which knows the real window) is never overridden by a stale table.
 fn policy_for(model: Option<&str>) -> Option<session_store::ModelPolicy> {
@@ -1442,6 +1438,8 @@ fn policy_for(model: Option<&str>) -> Option<session_store::ModelPolicy> {
     .then_some(policy)
 }
 
+const DEFAULT_CONTEXT_LIMIT: u32 = 200_000;
+
 fn context_limit_for(headers: &HeaderMap, model: Option<&str>) -> u32 {
     headers
         .get("x-bili-plugin-context-window")
@@ -1449,7 +1447,7 @@ fn context_limit_for(headers: &HeaderMap, model: Option<&str>) -> u32 {
         .and_then(|value| value.trim().parse::<u32>().ok())
         .filter(|value| (1024..=2_000_000).contains(value))
         .or_else(|| policy_for(model).and_then(|policy| policy.context_window))
-        .unwrap_or(200_000)
+        .unwrap_or(DEFAULT_CONTEXT_LIMIT)
 }
 
 fn context_limit(headers: &HeaderMap) -> u32 {
@@ -1818,27 +1816,28 @@ fn external_summary_chain() -> Option<summarizer::ExternalSummary> {
     summarizer::from_config(&document).filter(summarizer::ExternalSummary::is_active)
 }
 
+fn startup_compress_settings() -> Value {
+    std::fs::read(config_path())
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+        .and_then(|mut doc| doc.get_mut("compress").map(Value::take))
+        .unwrap_or_default()
+}
+
 /// P1 auto fallback is opt-in: `BILI_AUTO_FALLBACK=1` (or true/on/yes) turns it
 /// on regardless of config, `0`/anything else in the env turns it off; without
 /// the env var the config key `compress.autoFallback.enabled` decides, default
 /// false. Resolved once at startup so a per-request config read cannot flip it
 /// mid-conversation.
-fn auto_fallback_enabled() -> bool {
+fn auto_fallback_enabled(compress: &Value) -> bool {
     if let Some(value) = env_str("BILI_AUTO_FALLBACK") {
         let value = value.trim().to_ascii_lowercase();
         if !value.is_empty() {
             return matches!(value.as_str(), "1" | "true" | "on" | "yes");
         }
     }
-    let Some(text) = std::fs::read_to_string(config_path()).ok() else {
-        return false;
-    };
-    let Ok(document) = serde_json::from_str::<Value>(&text) else {
-        return false;
-    };
-    document
-        .get("compress")
-        .and_then(|compress| compress.get("autoFallback"))
+    compress
+        .get("autoFallback")
         .and_then(|fallback| fallback.get("enabled"))
         .and_then(Value::as_bool)
         .unwrap_or(false)
@@ -1847,22 +1846,15 @@ fn auto_fallback_enabled() -> bool {
 /// Phase 3.1 speculation is opt-in: `BILI_SPECULATION=1` (or true/on/yes), else
 /// the config key `compress.speculation.enabled`, default false. Resolved once
 /// at startup like the fallback switch.
-fn speculation_enabled() -> bool {
+fn speculation_enabled(compress: &Value) -> bool {
     if let Some(value) = env_str("BILI_SPECULATION") {
         let value = value.trim().to_ascii_lowercase();
         if !value.is_empty() {
             return matches!(value.as_str(), "1" | "true" | "on" | "yes");
         }
     }
-    let Some(text) = std::fs::read_to_string(config_path()).ok() else {
-        return false;
-    };
-    let Ok(document) = serde_json::from_str::<Value>(&text) else {
-        return false;
-    };
-    document
-        .get("compress")
-        .and_then(|compress| compress.get("speculation"))
+    compress
+        .get("speculation")
         .and_then(|speculation| speculation.get("enabled"))
         .and_then(Value::as_bool)
         .unwrap_or(false)
@@ -2768,6 +2760,7 @@ async fn main() {
 
     let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
     let initial_watchers: HashSet<u32> = parent_pid.into_iter().collect();
+    let compress = startup_compress_settings();
     let state = Arc::new(AppState {
         client,
         origin: origin.clone(),
@@ -2780,18 +2773,21 @@ async fn main() {
         parent_pid,
         watchers: Mutex::new(initial_watchers),
         shutdown_tx: shutdown_tx.clone(),
-        sessions: session_store::Store::with_dir(sessions_dir.join("rust-sessions")).await,
+        sessions: session_store::Store::with_dir(sessions_dir.join("rust-sessions"))
+            .await
+            .with_compress_settings(&compress),
         upstream: Mutex::new(env_str("BILI_UPSTREAM")),
         upstream_failures: Mutex::new(HashMap::new()),
         usage_source: opts.usage_source,
-        auto_fallback: auto_fallback_enabled(),
-        speculation: speculation_enabled(),
+        auto_fallback: auto_fallback_enabled(&compress),
+        speculation: speculation_enabled(&compress),
         launch_token: launch_token.clone(),
         admin_origins,
         upstream_allowlist,
         allow_private_upstreams,
     });
 
+    drop(compress);
     let instance = ProxyInstanceFile {
         origin: origin.clone(),
         instance_id: instance_id.clone(),

@@ -81,9 +81,8 @@ Invoke-WebRequest `
   `/__bili/config`（GET 原始配置；PUT 全量 `file` 或 `dsh` 合并）、
   `/__bili/notices`、`/__bili/update/state`、`/__bili/update/check`、
   `/__bili/session-report?session=<id>&format=md|svg`。
-- 持久化：`rust-sessions/<hash>.json` 保存完整 kernel 状态，旁边
-  `<hash>.meta.json` 是启动索引。启动只读 meta，会话首次被访问时才读完整
-  JSON；旧快照首次启动会迁移生成 meta。`/__bili/status` 的
+- 持久化：默认在会话目录的 `rust-sessions/sessions.db` 保存快照和索引。
+  启动时加载索引，首次访问会话时才读取完整快照。`/__bili/status` 的
   `storage.loadedSessions` / `indexedSessions` 可用于确认。
 
 ## 接入 DSH
@@ -123,8 +122,7 @@ $env:BILLION_CONTEXT_NODE = "<本目录>\billion-context-proxy.exe"
 - 宿主随请求注入 ACP standing instructions（ref 规则、压缩/恢复/检索工具说明），
   与 Node 行为对齐。
 - 上下文按折后投影发送；折叠后的摘要留在原位置，原消息不再上行。
-- 会话快照写入 `rust-sessions/<sha256(key)>.json`（原子替换），重启后恢复块、refs 和
-  计数；Node 的 SQLite 历史不导入，`last_view` 视图对账不持久化。
+- 重启后从会话快照恢复块、refs 和计数；Node 的 SQLite 历史不导入，`last_view` 视图对账不持久化。
 - 外部摘要预检（2026-11-23 移植）：DSH 的 compaction 调用（头
   `x-bili-plugin(-agent): dsh` + `x-bili-plugin-purpose: compaction`，或请求体最后一条
   user 文本以 `You are now acting as a compaction engine…` 开头）不再转发，直接以 bili
@@ -135,8 +133,8 @@ $env:BILLION_CONTEXT_NODE = "<本目录>\billion-context-proxy.exe"
   checkpoint；诊断需要时可用 `dsh.authoredCompactionRefuse=false` 恢复转发。
 - 外部摘要链（`compress.externalSummary`，2026-11-23）：插件 `compress`/`acp_compress` 在折叠前
   先调用配置里的 Provider 模型逐 range 写摘要，覆盖模型自己的 `summary`（之后仍过占位/拒答闸门，
-  并追加 host-carried 用户意图）；失败 fail-open 保留模型摘要。配置与 Node 版共用
-  `~/.config/billion-context/billion-context.json` 的 `providers.<name>`（`baseUrl`、`api` 仅
+  并追加 host-carried 用户意图）；失败 fail-open 保留模型摘要。配置使用 Rust 版独立的
+  `~/.config/bili-rs/config.json` 的 `providers.<name>`（`baseUrl`、`api` 仅
   `openai`、`apiKeyEnv` 或 `credentialRef`、`models.<model>`）与
   `compress.externalSummary{enabled,targets,budget}`；凭据回退读 `~/.dsh/.credentials.yaml` 的
   `refs:`。目标不可解析或不支持时整链禁用并警告。
@@ -161,10 +159,11 @@ billion-context-proxy --version | -V     # 版本与构建身份
 | `BILI_UPSTREAM` | 可选的上游基址提示；默认不设置，不伪造启动上游 |
 | `BILI_DSH_AUTHORED_COMPACTION` | 存在且不为 `0` 时启用外部摘要预检；否则读配置 `dsh.authoredCompaction`（默认启用） |
 | `BILI_DSH_COMPACTION_REFUSE` | 存在且不为 `0` 时无 active block 也拒绝 compaction 调用（默认拒绝；`0` = 转发，仅诊断用） |
-| `XDG_STATE_HOME` / `XDG_DATA_HOME` | 覆盖状态/数据目录 |
+| `XDG_STATE_HOME` / `XDG_DATA_HOME` | 覆盖状态和数据的根目录，均使用其下的 `bili-rs/` |
+| `BILI_SESSIONS_DIR` | 显式指定会话目录，优先于 `XDG_DATA_HOME` |
 
-状态目录默认 `~/.local/state/billion-context`，与 Node 版同级，但本包不会修改
-Node 的数据库或配置。
+状态目录默认 `~/.local/state/bili-rs/`，会话目录默认 `~/.local/share/bili-rs/sessions/`。
+不自动读取或迁移旧目录中的数据。
 
 ## 测试
 

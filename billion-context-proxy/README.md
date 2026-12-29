@@ -41,8 +41,13 @@ target\release\billion-context-proxy.exe start --port 18113 --debug
 ```
 
 默认 `127.0.0.1:18787`；`--passthrough` 关闭压缩，`--strict-port` 端口占用时退出。
-状态目录为 `~/.local/state/billion-context`（可用 `XDG_STATE_HOME` 覆盖），与 Node
-版同级但不读写其数据库。
+
+| 用途 | 默认目录 | 自定义目录 |
+| --- | --- | --- |
+| 会话、归档和用量账本 | `~/.local/share/bili-rs/sessions/` | `$XDG_DATA_HOME/bili-rs/sessions/`，或直接指定 `BILI_SESSIONS_DIR`（优先） |
+| 运行标记 `proxy-origin` 和 `instances/` | `~/.local/state/bili-rs/` | `$XDG_STATE_HOME/bili-rs/` |
+
+默认不查找、迁移或删除原版目录中的文件。升级后，旧目录中的 Rust 会话不会自动显示。
 
 ## 安全边界
 
@@ -109,12 +114,26 @@ $env:BILLION_CONTEXT_NODE = "C:\path\to\billion-context-proxy.exe"
 
 ## 已知限制
 
-- 会话快照在 `rust-sessions/<sha256(key)>.json`，重启后恢复块、refs 和计数；
+- 会话快照默认保存在会话目录下的 `rust-sessions/sessions.db`，重启后恢复块、refs 和计数；
   Node 的 SQLite 历史不导入，视图对账（`last_view`）不持久化。
 - 非插件直连 lane 不会自动拦截模型返回的 `compress` 工具调用；压缩走插件
   `/__bili/plugin/tool` 或宿主注入的 nudge/tool 面。
 - 管理 SPA、图片缩放、更新/通知/配置等 Node 端点未实现；
   `pricing` 仅返回会话模型，价格注册表未内置。
+
+## 配置文件
+
+Rust 代理默认读写 `~/.config/bili-rs/config.json`，不自动读取或迁移 Node 版配置。
+设置 `XDG_CONFIG_HOME` 后使用 `$XDG_CONFIG_HOME/bili-rs/config.json`；显式指定的 `BILI_CONFIG_FILE` 优先级最高。
+
+## 压缩提醒步长（compress.nudgeGrowthTokens）
+
+默认沿用原版的 **50,000 tokens**。这是日常提醒的增长步长，不是固定的上下文总量上限，也不会强制压缩。
+如需调整，在配置文件中设置正整数，重启代理后生效。缺省或无效值沿用默认步长。例如改为 100K：
+
+```json
+{ "compress": { "nudgeGrowthTokens": 100000 } }
+```
 
 ## 外部摘要预检
 
@@ -129,8 +148,7 @@ wire 形状跟随请求的 `stream` 字段；没有 active block 时返回 422
 
 ## 外部摘要链（compress.externalSummary）
 
-与 Node 版共用同一份 `~/.config/billion-context/billion-context.json`（本机也可用
-`BILI_CONFIG_FILE` 指定）：`providers.<name>` 声明 `baseUrl`、`api`（本实现只支持
+在 Rust 代理的配置文件中，`providers.<name>` 声明 `baseUrl`、`api`（本实现只支持
 `openai`）、恰好一个凭据 `apiKeyEnv` 或 `credentialRef`、以及 `models.<model>` 的
 `contextWindow`/`outputTokens`/`stream`；`compress.externalSummary` 打开外链
 （`enabled`、`targets: ["provider/model"]`、`budget.totalTimeoutMs/targetTimeoutMs/maxSummaryBytes/maxInputChars/maxOutputTokens/maxCallsPerSession/maxSpeculationCalls`）。

@@ -7,8 +7,7 @@
 //! own `summary` degrades to an advisory hint and the fold lands the text this
 //! chain produced.
 //!
-//! Configuration is read from the same `billion-context.json` the Node proxy
-//! uses, and only the surface that is needed here is interpreted:
+//! Only these fields of the Rust proxy's own configuration are interpreted:
 //!
 //! * `providers.<name>` — a *named dial recipe*: `baseUrl`, `api`, exactly one
 //!   credential (`apiKeyEnv` or `credentialRef`), and a `models` table whose
@@ -29,7 +28,7 @@
 //! * Credentials come from the recipe's environment variable and, when that
 //!   variable is absent, from the harness credential file
 //!   (`~/.dsh/.credentials.yaml`, `refs:` section). Both are looked up at call
-//!   time, so the key never lands in `billion-context.json`.
+//!   time, so the key never lands in the proxy config.
 //!
 //! Fail-open is deliberate: if the chain produces nothing, the host keeps the
 //! model-authored summaries and the fold still lands. The Node proxy is

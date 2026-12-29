@@ -3,8 +3,8 @@
 //! The host learns the conversation id from the
 //! `x-bili-plugin-conversation` header every turn and re-projects the body
 //! through the current kernel state. Session state lives here, keyed by that
-//! id. It is snapshotted atomically to `rust-sessions/<sha256(key)>.json`
-//! (kernel `State` plus host counters) so a restart resumes folds and refs.
+//! id. By default `rust-sessions/sessions.db` stores the kernel state and
+//! host counters together so a restart resumes folds and refs.
 
 use std::collections::{HashMap, HashSet};
 use std::fs;
@@ -58,7 +58,7 @@ pub struct ModelPolicy {
 }
 
 /// Phase 3.2: window advertised by a `modelPolicies` entry in
-/// `billion-context.json`. Exact model id first, then a case-insensitive match;
+/// the proxy config. Exact model id first, then a case-insensitive match;
 /// a missing, malformed or out-of-range entry returns `None` so the caller
 /// keeps DSH's header value or the default window.
 ///
@@ -544,6 +544,7 @@ pub struct Store {
     dir: Option<Arc<PathBuf>>,
     artifacts: Option<ArtifactStore>,
     prune_policy: PrunePolicy,
+    nudge_growth_tokens: Option<u32>,
 }
 
 /// On-disk snapshot. `state` carries the kernel's blocks/refs; the rest keeps
@@ -677,7 +678,17 @@ impl Store {
             dir: None,
             artifacts: None,
             prune_policy: PrunePolicy::default(),
+            nudge_growth_tokens: None,
         }
+    }
+
+    pub fn with_compress_settings(mut self, compress: &Value) -> Self {
+        self.nudge_growth_tokens = compress
+            .get("nudgeGrowthTokens")
+            .and_then(Value::as_u64)
+            .and_then(|tokens| u32::try_from(tokens).ok())
+            .filter(|&tokens| tokens > 0);
+        self
     }
 
     /// A store backed by `<dir>/sessions.db`, with the artifact store rooted at
@@ -701,12 +712,11 @@ impl Store {
             }
         };
         let store = Self {
-            inner: Arc::new(Mutex::new(HashMap::new())),
-            index: Arc::new(RwLock::new(HashMap::new())),
             db,
             dir: Some(Arc::new(dir)),
             artifacts,
             prune_policy,
+            ..Self::new()
         };
         store.load_index().await;
         store
@@ -764,12 +774,22 @@ impl Store {
         }
     }
 
-    fn entry_from_snapshot(snapshot: Persisted) -> Entry {
-        let context_limit = snapshot.context_limit.max(1);
-        let mut session = Session::new(Config::new(context_limit))
+    fn new_session(&self, context_limit: u32) -> Session {
+        let mut config = Config::new(context_limit);
+        if let Some(step) = self.nudge_growth_tokens {
+            // Match the reference: pin both bounds so the step is independent of window size.
+            config.nudge.growth_floor = step;
+            config.nudge.growth_cap = step;
+        }
+        Session::new(config)
             .with_estimator(Self::estimator_for())
             .with_view_mode(billion_context::ViewMode::Send)
-            .with_reconcile(true);
+            .with_reconcile(true)
+    }
+
+    fn entry_from_snapshot(&self, snapshot: Persisted) -> Entry {
+        let context_limit = snapshot.context_limit.max(1);
+        let mut session = self.new_session(context_limit);
         *session.state_mut() = snapshot.state;
         let mut entry = Entry {
             session,
@@ -1047,7 +1067,7 @@ impl Store {
             if index.contains_key(&key) {
                 continue;
             }
-            let entry = Self::entry_from_snapshot(snapshot);
+            let entry = self.entry_from_snapshot(snapshot);
             let meta = Self::meta_from_entry(&key, &entry);
             if let Some(db) = self.db.as_ref() {
                 let row = Self::sql_row_from_meta(&meta, text.into_bytes());
@@ -1250,7 +1270,7 @@ impl Store {
         if snapshot.version > SNAPSHOT_VERSION {
             return None;
         }
-        Some(Self::entry_from_snapshot(snapshot))
+        Some(self.entry_from_snapshot(snapshot))
     }
 
     /// Storage shape for `/__bili/status`: what is actually persisted.
@@ -1342,10 +1362,7 @@ impl Store {
             guard.insert(key.to_string(), entry);
         }
         let entry = guard.entry(key.to_string()).or_insert_with(|| Entry {
-            session: Session::new(Config::new(context_limit))
-                .with_estimator(Self::estimator_for())
-                .with_view_mode(billion_context::ViewMode::Send)
-                .with_reconcile(true),
+            session: self.new_session(context_limit),
             context_limit,
             tokens: 0,
             ranges: Vec::new(),
@@ -1393,10 +1410,7 @@ impl Store {
         if entry.context_limit != context_limit {
             // A resumed conversation can arrive with a different model window;
             // rebuild rather than run the old window's thresholds forever.
-            entry.session = Session::new(Config::new(context_limit))
-                .with_estimator(Self::estimator_for())
-                .with_view_mode(billion_context::ViewMode::Send)
-                .with_reconcile(true);
+            entry.session = self.new_session(context_limit);
             entry.context_limit = context_limit;
             entry.tokens = 0;
             entry.ranges.clear();
@@ -2654,10 +2668,7 @@ impl Store {
                     )];
                     messages.extend(entry.last_messages[tail_start..].iter().cloned());
                     let token_count = estimate_messages_tokens(&messages) as u32;
-                    let mut fresh = Session::new(Config::new(entry.context_limit))
-                        .with_estimator(Self::estimator_for())
-                        .with_view_mode(billion_context::ViewMode::Send)
-                        .with_reconcile(true);
+                    let mut fresh = self.new_session(entry.context_limit);
                     fresh.process_turn(TurnInput {
                         messages: &messages,
                         token_count,
@@ -4693,6 +4704,30 @@ mod tests {
             Some(SUMMARY_MAX_CHARS_CEIL)
         );
         assert_eq!(summary_max_chars(&json!({})), None);
+    }
+
+    #[test]
+    fn nudge_growth_step_matches_reference_across_window_sizes() {
+        for (settings, expected) in [
+            (json!({}), 50_000),
+            (json!({"nudgeGrowthTokens": 0}), 50_000),
+            (json!({"nudgeGrowthTokens": -1}), 50_000),
+            (json!({"nudgeGrowthTokens": 4_294_967_296_u64}), 50_000),
+            (json!({"nudgeGrowthTokens": 30_000}), 30_000),
+            (json!({"nudgeGrowthTokens": 100_000}), 100_000),
+        ] {
+            let store = Store::new().with_compress_settings(&settings);
+            for window in [128_000, 2_000_000] {
+                let turn = store.new_session(window).process_turn(TurnInput {
+                    messages: &[Message::text("first", Role::User, "hello")],
+                    token_count: 2,
+                    render: RenderStrategy::None,
+                    now: 1,
+                });
+                let step = turn.nudge.unwrap().breakdown.nudge_growth_tokens;
+                assert_eq!(step, expected, "{settings}, window={window}");
+            }
+        }
     }
 
     #[tokio::test]
