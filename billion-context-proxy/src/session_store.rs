@@ -5985,6 +5985,47 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn cold_tier_two_append_matches_a_full_turn() {
+        let (disk, dir) = archive_test_store().await;
+        let full = Store::new(); // No stored prefix: every turn runs on the entire history.
+        let mut history = six_long_messages();
+        history[1] = Message::text("first", Role::Assistant, "first result ".repeat(500));
+        history[2] = Message::text("second", Role::Assistant, "next result ".repeat(500));
+        for store in [&full, &disk] {
+            store.prepare("s", 200_000, &history, 30_000, None).await;
+            for (start, end) in [("m00002", "m00003"), ("b1", "b1")] {
+                let args = json!({"ranges":[{"start":start, "end":end, "summary":P3_SUMMARY}]});
+                let (text, outcome, _) = store.tool("s", 200_000, "compress", &args).await;
+                assert_eq!(outcome, Some("applied"), "{text}");
+            }
+        }
+        drop(disk);
+        let disk = Store::with_dir(dir.clone()).await;
+        let delta = [
+            Message::tool_call("c", "read", "t", "{}"),
+            Message::tool_result("r", "read", "t", "ok"),
+        ];
+        let (_, turn) = disk
+            .append("s", 3, history.last().unwrap().id.as_str(), "op", &delta)
+            .await
+            .unwrap();
+        let turn = turn.unwrap();
+        history.extend(delta);
+        let expected = full.prepare("s", 200_000, &history, 30_002, None).await;
+        assert_eq!(turn.messages, expected.messages);
+        assert_eq!(turn.ranges, expected.ranges);
+        let actual = disk.existing("s").await;
+        let expected = full.existing("s").await;
+        let actual = actual.as_ref().unwrap().session.state();
+        let expected = expected.as_ref().unwrap().session.state();
+        assert_eq!(actual.active_blocks().next().unwrap().tier, Tier::T2);
+        assert_eq!(actual.protected_refs, expected.protected_refs);
+        assert_eq!(actual.token_snapshot, expected.token_snapshot);
+        drop(disk);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
     async fn cache_evicts_idle_entries_not_a_locked_session() {
         let (mut store, dir) = archive_test_store().await;
         let messages = six_long_messages();
