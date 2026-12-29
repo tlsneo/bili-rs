@@ -6,7 +6,14 @@ type Messages = ContextEvent["messages"];
 type Message = Messages[number];
 type Cursor = { turn: number; parent: string };
 type Patch = { id: string; tag?: string; text?: string };
-type View = { cursor: Cursor; view: Patch[]; nudge?: string };
+export type Footer = {
+  compressed: number;
+  decompressed: number;
+  retrieved: number;
+  tiers: [number, number, number];
+  tokens: number;
+};
+type View = { cursor: Cursor; view: Patch[]; nudge?: string; footer?: Footer };
 type Checkpoint = {
   session: string;
   leaf: string;
@@ -112,6 +119,25 @@ function apply(messages: Messages, reply: View): Messages {
   return result;
 }
 
+const compact = new Intl.NumberFormat("en", { notation: "compact", maximumFractionDigits: 1 });
+
+export function showFooter(ctx: ExtensionContext, footer?: Footer) {
+  if (!ctx.hasUI || !footer) return;
+  const { compressed, decompressed, retrieved, tiers, tokens } = footer;
+  const { theme } = ctx.ui;
+  const counts = [
+    theme.fg("success", `C${compressed}`),
+    theme.fg("syntaxString", `D${decompressed}`),
+    theme.fg("mdLink", `R${retrieved}`),
+  ].join(" ");
+  const levels = tiers.map((count, i) => `T${i + 1}:${count}`).join(" ");
+  ctx.ui.setStatus("bili-rs", [
+    `📦 ACP ${counts}`,
+    theme.fg("syntaxVariable", levels),
+    theme.fg("success", `↓${compact.format(tokens).toLowerCase()}`),
+  ].join(theme.fg("dim", " │ ")));
+}
+
 export function projection(client: Client) {
   let previous: Checkpoint | undefined;
   return async (ctx: ExtensionContext, messages: Messages) => {
@@ -130,6 +156,7 @@ export function projection(client: Client) {
     if ("resync" in reply && start) reply = await sync(0);
     if ("resync" in reply) throw new Error("Rust engine could not reconcile Pi history");
     const view = apply(messages, reply);
+    showFooter(ctx, reply.footer);
     previous = leaf ? { session, leaf, count: messages.length, cursor: reply.cursor } : undefined;
     return view;
   };

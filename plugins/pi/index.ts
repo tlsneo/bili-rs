@@ -1,10 +1,10 @@
 import type { ExtensionAPI, ExtensionContext, ToolDefinition } from "@earendil-works/pi-coding-agent";
 import { Client } from "./client.ts";
-import { projection } from "./context.ts";
+import { type Footer, projection, showFooter } from "./context.ts";
 
 type ManifestTool = { name: string; description: string; input_schema: ToolDefinition["parameters"] };
-type Manifest = { tools: { anthropic: ManifestTool[] } };
-type Receipt = { outcome: string; result: string };
+type Manifest = { tools: { anthropic: ManifestTool[] }; footer?: Footer };
+type Receipt = { outcome: string; result: string; footer?: Footer };
 
 function notify(ctx: ExtensionContext, text: string, level: "error" | "info") {
   if (ctx.hasUI) ctx.ui.notify(text, level);
@@ -16,19 +16,23 @@ export default function bili(pi: ExtensionAPI) {
   const project = projection(client);
   let ready = false;
 
-  function tool(ctx: ExtensionContext, name: string, args: unknown, toolCallId?: string) {
-    return client.call<Receipt>("tool", {
+  async function tool(ctx: ExtensionContext, name: string, args: unknown, toolCallId?: string) {
+    const receipt = await client.call<Receipt>("tool", {
       conversationId: ctx.sessionManager.getSessionId(), tool: name, args, toolCallId,
     });
+    showFooter(ctx, receipt.footer);
+    return receipt;
   }
 
   pi.on("session_start", async (_, ctx) => {
-    if (ready) return;
-    if (pi.getAllTools().some(t => t.name === "compress")) {
+    if (!ready && pi.getAllTools().some(t => t.name === "compress")) {
       notify(ctx, "bili-rs: another extension already owns compress. Disable it before loading bili-rs.", "error");
       return;
     }
-    const { tools } = await client.call<Manifest>("manifest");
+    const query = ctx.hasUI ? `?conversationId=${encodeURIComponent(ctx.sessionManager.getSessionId())}` : "";
+    const { tools, footer } = await client.call<Manifest>(`manifest${query}`);
+    showFooter(ctx, footer);
+    if (ready) return;
     for (const { name, description, input_schema } of tools.anthropic) {
       pi.registerTool({
         name, label: name, description, parameters: input_schema,
