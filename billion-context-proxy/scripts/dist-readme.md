@@ -81,9 +81,9 @@ Invoke-WebRequest `
   `/__bili/config`（GET 原始配置；PUT 全量 `file` 或 `dsh` 合并）、
   `/__bili/notices`、`/__bili/update/state`、`/__bili/update/check`、
   `/__bili/session-report?session=<id>&format=md|svg`。
-- 持久化：默认在会话目录的 `rust-sessions/sessions.db` 保存快照和索引。
-  启动时加载索引，首次访问会话时才读取完整快照。`/__bili/status` 的
-  `storage.loadedSessions` / `indexedSessions` 可用于确认。
+- 会话：模型请求需带 `x-bili-plugin-conversation`、`x-conversation-id`、`x-session-id` 或 `session-id`。无会话 ID 的普通请求直接转发，不依赖 `metadata.user_id`。
+- 持久化：会话目录的 `redb-sessions/sessions.redb` 按消息保存，启动只加载索引，首次访问再读活动正文。
+  `GET /__bili/status` 的 `storage` 提供 `loadedSessions`、`indexedSessions` 和 `estimatedCacheBytes`。512 MiB 是缓存预算，不是 RSS 上限。
 
 ## 接入 DSH
 
@@ -122,7 +122,7 @@ $env:BILLION_CONTEXT_NODE = "<本目录>\billion-context-proxy.exe"
 - 宿主随请求注入 ACP standing instructions（ref 规则、压缩/恢复/检索工具说明），
   与 Node 行为对齐。
 - 上下文按折后投影发送；折叠后的摘要留在原位置，原消息不再上行。
-- 重启后从会话快照恢复块、refs 和计数；Node 的 SQLite 历史不导入，`last_view` 视图对账不持久化。
+- 重启后从 redb 恢复块、refs 和计数，不导入旧 Rust / Node 历史。重试同一工具写入时复用 `toolCallId` 和原参数。
 - 外部摘要预检（2026-11-23 移植）：DSH 的 compaction 调用（头
   `x-bili-plugin(-agent): dsh` + `x-bili-plugin-purpose: compaction`，或请求体最后一条
   user 文本以 `You are now acting as a compaction engine…` 开头）不再转发，直接以 bili
@@ -175,7 +175,7 @@ node tests/mock-upstream.js   # 本地 mock 上游，默认 18110
 ```
 
 `cargo test` 当前 {{TEST_COUNT}} passed，覆盖：Anthropic/OpenAI 双向转换、工具注入、
-usage 语义、ref 标签、standing instructions、空闲 nudge 抑制、会话快照恢复、构建身份。
+usage 语义、ref 标签、standing instructions、空闲 nudge 抑制、会话恢复、构建身份。
 
 ## 替换现有 Node 宿主
 

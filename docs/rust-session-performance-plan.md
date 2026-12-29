@@ -1,6 +1,6 @@
 # Rust 数据库与 Session 性能改造实施方案
 
-**状态：方案已整理，尚未开始本轮性能改造。** 本文给出建议开发顺序；已确认的取舍见 [ADR 0001](adr/0001-pi-local-context-engine.md)，概念见[术语表](../CONTEXT.md)。
+**状态：Rust 存储与会话改造已实现，首轮本机压测完成。** [实测结果和已知限制](rust-session-performance-results.md) · [ADR 0001](adr/0001-pi-local-context-engine.md) · [术语表](../CONTEXT.md)。下文保留原实施顺序与验收目标。
 
 先解决两个问题：**一个会话等磁盘时，不拖住其他会话；追加一条消息或记一次用量时，不重写整个会话。** 不以删历史、跳过校验或限制 Agent 数量换速度。
 
@@ -20,7 +20,7 @@
 | 已观察到的现象 | 基线代码位置 | 要复现的实验 |
 | --- | --- | --- |
 | A 等待数据库写锁时，B 的内存查询超过 100 ms 超时 | [`session_store.rs`](../billion-context-proxy/src/session_store.rs) 的 `ensure_loaded`、`with_entry`、`record_usage` 持有共享锁等待 I/O | 人为暂停 A 的存储操作，检查 B 是否能在释放 A 之前完成 |
-| 已折叠历史从 8 KiB 增至 8 MiB，准备请求从 0.98 增至 64.31 ms，记录用量从 0.76 增至 31.06 ms | `Store::persist` 克隆消息和内核状态，[`db.rs`](../billion-context-proxy/src/db.rs) 的 `Db::upsert` 覆写整个 `snapshot` | 保持 9 条可见消息和相同新增内容，分别测准备请求、用量更新的耗时和写入字节 |
+| 已折叠历史从 8 KiB 增至 8 MiB，准备请求从 0.98 增至 64.31 ms，记录用量从 0.76 增至 31.06 ms | `Store::persist` 克隆消息和内核状态，基线 `billion-context-proxy/src/db.rs` 的 `Db::upsert` 覆写整个 `snapshot` | 保持 9 条可见消息和相同新增内容，分别测准备请求、用量更新的耗时和写入字节 |
 
 以上是此前 Rust 局部实验，不是 P95，也不能用来判定原版 TypeScript 的瓶颈。先把实验变成可重复运行的测试，再逐阶段复测。存储粒度与数据库同时变化时，只报告组合收益，不把全部提升归因于 redb。
 

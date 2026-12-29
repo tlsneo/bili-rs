@@ -6,7 +6,7 @@
 
 [English](README.md) · **简体中文**
 
-[Rust 数据库与 Session 性能改造计划](docs/rust-session-performance-plan.md) · [架构决策](docs/adr/0001-pi-local-context-engine.md)（规划中，非当前功能）
+[Rust 会话性能实测](docs/rust-session-performance-results.md) · [实施方案](docs/rust-session-performance-plan.md) · [架构决策与后续 Pi 规划](docs/adr/0001-pi-local-context-engine.md)
 
 [`ranxianglei/billion-context`](https://github.com/ranxianglei/billion-context) 的核心机制（引用分配、折叠、3 层 LSM、nudge 节奏、跨回合去重）用 Rust 重写，供任意 Rust 程序嵌入使用。
 

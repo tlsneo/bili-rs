@@ -47,7 +47,14 @@ target\release\billion-context-proxy.exe start --port 18113 --debug
 | 会话、归档和用量账本 | `~/.local/share/bili-rs/sessions/` | `$XDG_DATA_HOME/bili-rs/sessions/`，或直接指定 `BILI_SESSIONS_DIR`（优先） |
 | 运行标记 `proxy-origin` 和 `instances/` | `~/.local/state/bili-rs/` | `$XDG_STATE_HOME/bili-rs/` |
 
-默认不查找、迁移或删除原版目录中的文件。升级后，旧目录中的 Rust 会话不会自动显示。
+数据库为会话目录下的 `redb-sessions/sessions.redb`。不查找、迁移或删除旧 Rust / Node 数据，旧会话不会自动显示。
+
+## 会话与持久化
+
+- 普通模型请求按 `x-bili-plugin-conversation`、`x-conversation-id`、`x-session-id`、`session-id` 的顺序取会话 ID。没有 ID 时直接转发，不用 `metadata.user_id` 合并会话。
+- 同一 ID 串行处理；不同 ID 共用一个 redb 写入线程。消息正文按内容哈希去重、Zstd 压缩，更新用量不会重写历史。插件重试写操作时请沿用 `toolCallId`；同 ID 不同参数返回 409。
+- 启动读会话索引，首次使用再读引用、块、消息元数据和活动正文。`/__bili/status` 的 `storage` 报告已加载会话数和估算缓存量。512 MiB 是空闲会话逐出预算，不是进程 RSS 上限。
+- 现有 HTTP 协议仍发送完整历史，代理核对前缀后复用活动窗口。Rust 内部 `Store::append` 使用版本和父消息 ID，不是 HTTP 端点。见[实测数据](../docs/rust-session-performance-results.md)。
 
 ## 安全边界
 
@@ -74,7 +81,8 @@ target\release\billion-context-proxy.exe start --port 18113 --debug
 | `src/main.rs` | CLI、axum 路由、`/bili/` 转发、插件与管理端点、HTML 面板 |
 | `src/anthropic.rs` | Anthropic wire ↔ 内核消息、工具注入、cache 断点、ref 标签 |
 | `src/openai.rs` | OpenAI wire ↔ 内核消息、system 指令注入、工具注入 |
-| `src/session_store.rs` | 会话表、prepare/tool/status、range 预检、面板文本 |
+| `src/session_store.rs`、`src/session_store/` | 会话锁、投影、工具、增量追加、恢复与缓存 |
+| `src/storage.rs`、`src/redb_store.rs`、`src/message_record.rs` | 存储接口、事务和重试回执、消息正文编解码 |
 | `src/summarizer.rs` | `compress.externalSummary` 外部摘要链（Provider 配方、凭据、切片、调用与规范化） |
 | `src/dsh_compaction.rs` | DSH 原生 compaction 调用识别、bili 快照本地应答、无 block 时 422 拒绝 |
 | `src/usage.rs` | SSE/JSON usage 旁路采集（按协议解释 cached/context） |
@@ -114,8 +122,6 @@ $env:BILLION_CONTEXT_NODE = "C:\path\to\billion-context-proxy.exe"
 
 ## 已知限制
 
-- 会话快照默认保存在会话目录下的 `rust-sessions/sessions.db`，重启后恢复块、refs 和计数；
-  Node 的 SQLite 历史不导入，视图对账（`last_view`）不持久化。
 - 非插件直连 lane 不会自动拦截模型返回的 `compress` 工具调用；压缩走插件
   `/__bili/plugin/tool` 或宿主注入的 nudge/tool 面。
 - 管理 SPA、图片缩放、更新/通知/配置等 Node 端点未实现；
