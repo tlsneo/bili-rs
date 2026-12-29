@@ -235,10 +235,18 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn crash_before_commit_or_ack() -> Result<()> {
+    async fn crash_around_commit_and_ack() -> Result<()> {
         use std::{env, process};
 
         if let Some(path) = env::var_os("REDB_CRASH_DB") {
+            if env::var_os("REDB_CRASH_AFTER_ACK").is_some() {
+                let store = RedbStore::open(Path::new(&path))?;
+                assert!(matches!(
+                    store.commit(change("a", 1)).await?,
+                    Commit::Applied
+                ));
+                process::exit(73);
+            }
             let db = Database::create(Path::new(&path)).map_err(err)?;
             let (reply, _ack) = oneshot::channel();
             let batch = [(change("a", 1), reply)];
@@ -248,21 +256,23 @@ mod tests {
             process::exit(72);
         }
 
-        for committed in [false, true] {
+        for exit in [71, 72, 73] {
             let path = env::temp_dir().join(format!("{}.redb", uuid::Uuid::new_v4()));
             let mut child = process::Command::new(env::current_exe().map_err(err)?);
             child
                 .arg("--exact")
                 .arg(thread::current().name().unwrap())
                 .env("REDB_CRASH_DB", &path);
-            if !committed {
+            if exit == 71 {
                 child.env("REDB_CRASH_BEFORE_COMMIT", "1");
+            } else if exit == 73 {
+                child.env("REDB_CRASH_AFTER_ACK", "1");
             }
             let status = child.status().map_err(err)?;
-            assert_eq!(status.code(), Some(if committed { 72 } else { 71 }));
+            assert_eq!(status.code(), Some(exit));
 
             let store = RedbStore::open(&path)?;
-            if !committed {
+            if exit == 71 {
                 assert!(store.index()?.is_empty());
                 assert!(store.read("s", 1, 0, u64::MAX)?.is_empty());
                 assert!(store.blobs(&[[1; 32]]).is_err());
