@@ -31,7 +31,11 @@ fn err(e: impl std::fmt::Display) -> String {
 
 impl RedbStore {
     pub fn open(path: &Path) -> Result<Self> {
-        let db = Arc::new(Database::create(path).map_err(err)?);
+        Self::from_db(Database::create(path).map_err(err)?)
+    }
+
+    pub(crate) fn from_db(db: Database) -> Result<Self> {
+        let db = Arc::new(db);
         // Create all tables before the first reader can run.
         write_batch(&db, &[]).map_err(err)?;
         let (tx, rx) = mpsc::channel();

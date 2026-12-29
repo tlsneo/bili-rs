@@ -7,6 +7,8 @@
 
 mod append;
 mod cache;
+#[cfg(test)]
+mod io_test;
 mod records;
 use crate::storage::{Commit, Storage};
 use tokio::sync::OwnedMutexGuard;
