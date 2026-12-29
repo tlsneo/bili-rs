@@ -2,9 +2,15 @@
 use crate::{session_store::Store, usage::Usage};
 use billion_context::{Message, Role};
 use serde_json::json;
-use std::time::Instant;
+use std::{
+    sync::Arc,
+    time::{Duration, Instant},
+};
+use tokio::{sync::Barrier, task::JoinSet};
 
 const LIMIT: u32 = 100_000_000;
+const WARMUP: usize = 4;
+const SAMPLES: usize = 32;
 
 async fn folded(store: &Store, key: &str, n: u32, bytes: usize) -> Vec<Message> {
     let mut messages = vec![Message::text("opening", Role::User, "Work on the plan")];
@@ -75,6 +81,88 @@ async fn fixed_window() {
             "{n} folded x 4096 B, full resend={prepare:?}, usage={:?}",
             start.elapsed()
         );
+        drop(store);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+fn p95(samples: &[(Instant, Instant)]) -> Duration {
+    let mut times: Vec<_> = samples.iter().map(|&(start, end)| end - start).collect();
+    times.sort_unstable();
+    times[(times.len() * 95).div_ceil(100) - 1]
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "release benchmark"]
+async fn durable_append() {
+    for (n, sessions) in [(200, 1), (50_000, 1), (100_000, 1), (100_000, 64)] {
+        let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let store = Store::with_dir(dir.clone()).await;
+        let barrier = Arc::new(Barrier::new(sessions));
+        let mut tasks = JoinSet::new();
+        for index in 0..sessions {
+            let key = format!("session-{index}");
+            let history = if index == 0 { n } else { 200 };
+            let raw = folded(&store, &key, history, 128).await;
+            let mut previous = raw.last().unwrap().id.as_str().to_owned();
+            drop(raw);
+            let store = store.clone();
+            let barrier = barrier.clone();
+            tasks.spawn(async move {
+                let mut version = 2; // Initial history and fold.
+                let mut samples = Vec::with_capacity(SAMPLES);
+                for i in 0..WARMUP + SAMPLES {
+                    let id = format!("delta-{i:02}");
+                    let op = format!("append-{i:02}");
+                    let delta = [Message::text(&id, Role::User, format!("continue {i:02}"))];
+                    if i == WARMUP {
+                        barrier.wait().await;
+                    }
+                    let start = Instant::now();
+                    let (ack, projection) = store
+                        .append(&key, version, &previous, &op, &delta)
+                        .await
+                        .unwrap();
+                    version = ack;
+                    let projection = projection.unwrap();
+                    let end = Instant::now();
+                    if i >= WARMUP {
+                        samples.push((start, end));
+                    }
+                    check_window(&projection.messages, i + 1);
+                    assert_eq!(projection.messages.last().unwrap().id, delta[0].id);
+                    previous = id;
+                }
+                (index, samples)
+            });
+        }
+        let mut primary = Vec::new();
+        let mut small = Vec::new();
+        while let Some(result) = tasks.join_next().await {
+            let (index, samples) = result.unwrap();
+            if index == 0 {
+                primary = samples;
+            } else {
+                small.extend(samples);
+            }
+        }
+        let all = primary.iter().chain(&small);
+        let start = all.clone().map(|s| s.0).min().unwrap();
+        let end = all.map(|s| s.1).max().unwrap();
+        let rate = (sessions * SAMPLES) as f64 / (end - start).as_secs_f64();
+        let main_p95 = p95(&primary);
+        eprintln!(
+            "{sessions} sessions, {WARMUP} warmup + {SAMPLES} samples each, {n} folded x 128 B P95={main_p95:?}, total={rate:.1} appends/s"
+        );
+        if sessions > 1 {
+            let last_large = primary.last().unwrap().1;
+            let progress = small.iter().filter(|s| s.1 <= last_large).count();
+            let small_p95 = p95(&small);
+            eprintln!(
+                "63 small (200 folded) P95={small_p95:?}, committed by last large append={progress}/{}",
+                small.len()
+            );
+        }
         drop(store);
         std::fs::remove_dir_all(dir).unwrap();
     }
