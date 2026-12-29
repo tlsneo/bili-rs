@@ -82,8 +82,8 @@ Invoke-WebRequest `
   `/__bili/notices`、`/__bili/update/state`、`/__bili/update/check`、
   `/__bili/session-report?session=<id>&format=md|svg`。
 - 会话：模型请求需带 `x-bili-plugin-conversation`、`x-conversation-id`、`x-session-id` 或 `session-id`。无会话 ID 的普通请求直接转发，不依赖 `metadata.user_id`。
-- 持久化：会话目录的 `redb-sessions/sessions.redb` 按消息保存，启动只加载索引，首次访问再读活动正文。
-  `GET /__bili/status` 的 `storage` 提供 `loadedSessions`、`indexedSessions` 和 `estimatedCacheBytes`。512 MiB 是缓存预算，不是 RSS 上限。
+- 持久化：会话目录的 `redb-sessions/sessions.redb` 按消息保存，启动只读索引，查状态不读正文。完整历史请求提交后释放会话中的正文，折叠和恢复时按需读取。
+  `GET /__bili/status` 的 `storage` 提供 `loadedSessions`、`indexedSessions` 和 `estimatedCacheBytes`。512 MiB 是会话缓存预算，redb 另有 32 MiB 页缓存，不是 RSS 上限。
 
 ## 接入 DSH
 

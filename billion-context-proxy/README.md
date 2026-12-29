@@ -53,8 +53,9 @@ target\release\billion-context-proxy.exe start --port 18113 --debug
 
 - 普通模型请求按 `x-bili-plugin-conversation`、`x-conversation-id`、`x-session-id`、`session-id` 的顺序取会话 ID。没有 ID 时直接转发，不用 `metadata.user_id` 合并会话。
 - 同一 ID 串行处理；不同 ID 共用一个 redb 写入线程。消息正文按内容哈希去重、Zstd 压缩，更新用量不会重写历史。插件重试写操作时请沿用 `toolCallId`；同 ID 不同参数返回 409。
-- 启动读会话索引，首次使用再读引用、块、消息元数据和活动正文。`/__bili/status` 的 `storage` 报告已加载会话数和估算缓存量。512 MiB 是空闲会话逐出预算，不是进程 RSS 上限。
-- 现有 HTTP 协议仍发送完整历史，代理核对前缀后复用活动窗口。Rust 内部 `Store::append` 使用版本和父消息 ID，不是 HTTP 端点。见[实测数据](../docs/rust-session-performance-results.md)。
+- 启动只读会话索引。查看会话状态不加载消息正文。现有 HTTP 协议仍发送完整历史，代理核对前缀后从请求中取活动消息，提交成功后不在会话缓存里保留整份正文。
+- 折叠、恢复和首次游标追加按需从磁盘读取活动正文。Rust 内部 `Store::append` 使用版本和父消息 ID，保留活动窗口供后续增量复用，不是 HTTP 端点。
+- `/__bili/status` 的 `storage` 报告已加载会话数和估算缓存量。512 MiB 是空闲会话逐出预算，redb 另有 32 MiB 页缓存，两者都不是进程 RSS 上限。见[实测数据](../docs/rust-session-performance-results.md)。
 
 ## 安全边界
 
