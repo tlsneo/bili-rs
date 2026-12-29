@@ -22,6 +22,30 @@ struct Cursor {
     parent: String,
 }
 
+// The footer never needs the transcript, summary text or artifact inventory.
+#[derive(Default, Serialize)]
+pub struct Footer {
+    compressed: u64,
+    decompressed: usize,
+    retrieved: u64,
+    tiers: [usize; 3],
+    tokens: u64,
+}
+
+impl Entry {
+    fn footer(&self) -> Footer {
+        let status = self.session.status();
+        let state = self.session.state();
+        Footer {
+            compressed: status.compression_count,
+            decompressed: state.blocks.iter().filter(|b| b.restored_inline).count(),
+            retrieved: state.stats.retrieval_count,
+            tiers: status.tiers,
+            tokens: status.tokens_compressed,
+        }
+    }
+}
+
 #[derive(Serialize)]
 struct Patch<'a> {
     id: &'a str,
@@ -71,6 +95,7 @@ fn projection(entry: &Entry, prepared: &Prepared, parent: &str) -> Vec<u8> {
         cursor: Cursor,
         view: Vec<Patch<'a>>,
         nudge: &'a Option<String>,
+        footer: Footer,
     }
     serde_json::to_vec(&Reply {
         cursor: Cursor {
@@ -79,11 +104,20 @@ fn projection(entry: &Entry, prepared: &Prepared, parent: &str) -> Vec<u8> {
         },
         view,
         nudge: &prepared.nudge,
+        footer: entry.footer(),
     })
     .expect("Pi projection contains only strings and a turn number")
 }
 
 impl Store {
+    pub async fn pi_footer(&self, key: &str) -> Option<Footer> {
+        self.existing(key)
+            .await
+            .as_ref()
+            .filter(|entry| entry.protocol == "pi")
+            .map(Entry::footer)
+    }
+
     /// None asks Pi to resend its current branch. Never append to an unknown prefix.
     pub async fn pi_turn(&self, turn: Turn) -> Result<Option<Vec<u8>>> {
         let key = &turn.conversation_id;
@@ -166,6 +200,44 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn footer_keeps_totals_when_a_block_is_unfolded() {
+        let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let store = Store::with_dir(dir.clone()).await;
+        let turn = Turn {
+            conversation_id: "s".into(),
+            operation_id: "first".into(),
+            context_limit: 200_000,
+            model: "local".into(),
+            cursor: None,
+            messages: vec![
+                Message::text("a", Role::User, "Check the config"),
+                Message::text("b", Role::Assistant, "Config details. ".repeat(400)),
+                Message::text("c", Role::User, "Continue"),
+            ],
+        };
+        store.pi_turn(turn).await.unwrap().unwrap();
+        let fold = json!({"content": "m00002–m00002 config\nThe user chose a local configuration file and verified it works across restarts."});
+        store.tool("s", 200_000, "compress", &fold).await;
+        store
+            .tool("s", 200_000, "retrieve_raw", &json!({"block":"b1"}))
+            .await;
+        let folded = store.pi_footer("s").await.unwrap();
+        assert_eq!(folded.tiers, [1, 0, 0]);
+        assert!(folded.tokens > 0);
+        store
+            .tool("s", 200_000, "decompress", &json!({"blockId":"b1"}))
+            .await;
+        drop(store);
+        let store = Store::with_dir(dir.clone()).await;
+        let f = store.pi_footer("s").await.unwrap();
+        assert_eq!((f.compressed, f.decompressed, f.retrieved), (1, 1, 1));
+        assert_eq!(f.tiers, [0; 3]);
+        assert_eq!(f.tokens, folded.tokens);
+        drop(store);
+        fs::remove_dir_all(dir).unwrap();
+    }
 
     #[tokio::test]
     async fn latest_prompt_calibrates_pi_status_and_the_next_turn() {

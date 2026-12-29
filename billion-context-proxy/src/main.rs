@@ -1775,6 +1775,14 @@ async fn plugin_tool_handler(
     if let Some(blocks) = blocks {
         reply["blocksCreated"] = json!(blocks);
     }
+    #[cfg(unix)]
+    if matches!(
+        canonical,
+        "compress" | "decompress" | "retrieve_raw" | "acp_status"
+    ) && let Some(footer) = sessions.pi_footer(&key).await
+    {
+        reply["footer"] = json!(footer);
+    }
     axum::Json(reply).into_response()
 }
 

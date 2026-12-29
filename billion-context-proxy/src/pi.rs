@@ -50,7 +50,10 @@ async fn turn(
     }
 }
 
-async fn manifest() -> Json<Value> {
+async fn manifest(
+    State(store): State<Store>,
+    Query(query): Query<HashMap<String, String>>,
+) -> Json<Value> {
     let mut tools = advertised_tools(true);
     // A fresh window must be a Pi tree operation, not a reset behind Pi's back.
     tools.retain(|tool| tool["name"] != "reset_window");
@@ -78,7 +81,11 @@ async fn manifest() -> Json<Value> {
             _ => {}
         }
     }
-    Json(json!({"tools": {"anthropic": tools}}))
+    let mut reply = json!({"tools": {"anthropic": tools}});
+    if let Some(key) = query.get("conversationId") {
+        reply["footer"] = json!(store.pi_footer(key).await.unwrap_or_default());
+    }
+    Json(reply)
 }
 
 #[derive(Deserialize)]
