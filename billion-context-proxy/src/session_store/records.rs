@@ -140,11 +140,7 @@ impl Entry {
             .rows
             .iter()
             .enumerate()
-            .filter(|(i, row)| {
-                messages
-                    .get(*i)
-                    .is_none_or(|message| MessageRecord::new(message) != **row)
-            })
+            .filter(|(i, row)| messages.get(*i).is_none_or(|message| !row.matches(message)))
             .map(|(_, row)| row.message.id.base())
             .collect();
         let state = self.session.state_mut();

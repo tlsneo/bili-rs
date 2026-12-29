@@ -1179,7 +1179,7 @@ impl Store {
                 .rows
                 .iter()
                 .zip(messages)
-                .all(|(row, message)| row == &crate::message_record::MessageRecord::new(message));
+                .all(|(row, message)| row.matches(message));
         let active;
         let input = if verified {
             active = entry.extend_active(&messages[prefix..]);

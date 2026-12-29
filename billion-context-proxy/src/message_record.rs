@@ -36,6 +36,14 @@ impl MessageRecord {
         }
     }
 
+    /// Fingerprints and artifact links are derived from these same bytes.
+    pub fn matches(&self, message: &Message) -> bool {
+        let body = payload(message);
+        self.bytes == body.len()
+            && self.message == message.clone().with_body("")
+            && self.hash == Hash::from(Sha256::digest(body.as_bytes()))
+    }
+
     pub fn decode(&self, compressed: &[u8]) -> Result<Message> {
         let bytes = zstd::bulk::decompress(compressed, self.bytes).map_err(|e| e.to_string())?;
         let text = std::str::from_utf8(&bytes).map_err(|e| e.to_string())?;
@@ -65,6 +73,8 @@ mod tests {
             Message::tool_result("m4", "read", "c1", text).with_media_tokens(42),
         ] {
             let record = MessageRecord::new(&message);
+            assert!(record.matches(&message));
+            assert!(!record.matches(&message.clone().with_body(&text.replace('é', "è"))));
             assert_eq!(payload(&record.message), "");
             assert_eq!(record.hash, hash);
             assert_eq!(record.bytes, text.len());
