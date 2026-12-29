@@ -6,6 +6,8 @@
 
 [English](README.md) · **简体中文**
 
+[Rust 数据库与 Session 性能改造计划](docs/rust-session-performance-plan.md) · [架构决策](docs/adr/0001-pi-local-context-engine.md)（规划中，非当前功能）
+
 [`ranxianglei/billion-context`](https://github.com/ranxianglei/billion-context) 的核心机制（引用分配、折叠、3 层 LSM、nudge 节奏、跨回合去重）用 Rust 重写，供任意 Rust 程序嵌入使用。
 
 原项目是 TypeScript 的 ACP 代理，内核（`kernel/`，npm 包 `acp-kernel`）是框架无关的压缩引擎。这里移植内核，不移植代理和 Web 控制台；`billion-context-proxy` 是可选的 Rust 宿主，把内核接成转发、插件和管理面。
