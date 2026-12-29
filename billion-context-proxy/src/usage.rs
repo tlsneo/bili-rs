@@ -18,7 +18,7 @@ use crate::usage_ledger::{Finish, RequestRecord};
 
 /// Billing numbers for one upstream response.  All counters are cumulative
 /// session totals, so callers add rather than overwrite.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize)]
 pub struct Usage {
     pub input: u64,
     pub cached: u64,
@@ -328,6 +328,7 @@ where
         let mut hasher = Sha256::new();
         let mut received: u64 = 0;
         let mut recorded = false;
+        let request_id = ledger.as_ref().map(RequestRecord::request_id);
         let mut stream = stream;
         loop {
             match stream.next().await {
@@ -342,7 +343,9 @@ where
                                 // A terminal frame proves the upstream finished
                                 // billing even if the transport closes later.
                                 if let Some(usage) = acc.finish() {
-                                    store.record_usage(&key, fallback_model.as_deref(), usage).await;
+                                    if let Err(err) = store.record_usage(&key, fallback_model.as_deref(), usage, request_id).await {
+                                        eprintln!("usage commit failed: {err}");
+                                    }
                                 }
                                 if let Some(record) = ledger.as_ref() {
                                     let digest = hex::encode(hasher.clone().finalize());
@@ -387,7 +390,9 @@ where
             let digest = hex::encode(hasher.finalize());
             let fields = acc.fields();
             if let Some(usage) = acc.finish() {
-                store.record_usage(&key, fallback_model.as_deref(), usage).await;
+                if let Err(err) = store.record_usage(&key, fallback_model.as_deref(), usage, request_id).await {
+                    eprintln!("usage commit failed: {err}");
+                }
             }
             if let Some(record) = ledger.as_ref() {
                 if let Err(write_err) = record.finish(Finish::success(fields, digest, received)) {

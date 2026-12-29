@@ -287,11 +287,6 @@ impl Store {
         *entry.session.state_mut() = state;
         entry.load_active(db)?;
         entry.session.restore_view(&entry.last_messages);
-        entry.context_source = if entry.context_usage.is_some() {
-            "usage"
-        } else {
-            "estimate"
-        };
         if entry.fold_journal.iter().any(|j| j.phase != "end") {
             entry.metrics.fold_journal_recovered += 1;
         }

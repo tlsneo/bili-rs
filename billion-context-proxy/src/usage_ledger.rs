@@ -374,7 +374,6 @@ impl RequestRecord {
         }
     }
 
-    #[allow(dead_code)] // read by the ledger tests
     pub fn request_id(&self) -> &str {
         &self.request_id
     }

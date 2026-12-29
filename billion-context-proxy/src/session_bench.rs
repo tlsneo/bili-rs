@@ -76,7 +76,10 @@ async fn fixed_window() {
             context: 10,
         };
         let start = Instant::now();
-        store.record_usage("a", None, usage).await;
+        store
+            .record_usage("a", None, usage, Some("bill"))
+            .await
+            .unwrap();
         eprintln!(
             "{n} folded x 4096 B, full resend={prepare:?}, usage={:?}",
             start.elapsed()

@@ -616,6 +616,28 @@ struct SnapshotMeta {
     metrics: CompactionMetrics,
 }
 
+impl Entry {
+    // Billing can advance while the session body is evicted. The index owns
+    // these fields, even when the last kernel write predates the response.
+    fn sync_usage(&mut self, meta: &SnapshotMeta) {
+        self.version = meta.version;
+        self.last_seen = meta.last_seen;
+        self.model.clone_from(&meta.model);
+        self.input_tokens = meta.input_tokens;
+        self.cached_tokens = meta.cached_tokens;
+        self.output_tokens = meta.output_tokens;
+        self.context_usage = meta.context_usage;
+        self.context_source = if meta.context_usage.is_some() {
+            "usage"
+        } else {
+            "estimate"
+        };
+        self.cache_samples = meta.cache_samples;
+        self.context_tokens_total = meta.context_tokens_total;
+        self.metrics.estimate_vs_provider_delta = meta.metrics.estimate_vs_provider_delta;
+    }
+}
+
 impl Default for Store {
     fn default() -> Self {
         Self::new()
@@ -800,18 +822,21 @@ impl Store {
         let slot = self.inner.lock().await.acquire(key);
         let mut guard = slot.lock_owned().await;
         if guard.is_none()
-            && self.index.read().await.contains_key(key)
             && let Some(db) = self.db.clone()
+            && let Some(meta) = {
+                let index = self.index.read().await;
+                index.get(key).cloned()
+            }
         {
             let store = self.clone();
             let id = key.to_owned();
-            *guard = Some(
-                tokio::task::spawn_blocking(move || store.read_entry(db.as_ref(), &id))
-                    .await
-                    .map_err(|e| e.to_string())??,
-            );
-            self.account(key, guard.as_ref().unwrap().cache_bytes(), None)
-                .await;
+            let mut entry = tokio::task::spawn_blocking(move || store.read_entry(db.as_ref(), &id))
+                .await
+                .map_err(|e| e.to_string())??;
+            entry.sync_usage(&meta);
+            let bytes = entry.cache_bytes();
+            *guard = Some(entry);
+            self.account(key, bytes, None).await;
         }
         Ok(guard)
     }
@@ -2501,30 +2526,62 @@ impl Store {
         result
     }
 
-    /// Add one upstream response's billing numbers to the conversation totals.
-    /// Only called at end of stream, so one response adds exactly once.
-    pub async fn record_usage(&self, key: &str, request_model: Option<&str>, usage: Usage) {
-        let mut guard = self.existing(key).await;
-        let Some(entry) = guard.as_mut() else {
-            return;
+    /// Update only the session index and receipt, without loading a cold session.
+    pub async fn record_usage(
+        &self,
+        key: &str,
+        request_model: Option<&str>,
+        usage: Usage,
+        request_id: Option<&str>,
+    ) -> Result<(), String> {
+        let slot = self.inner.lock().await.acquire(key);
+        let mut guard = slot.lock_owned().await;
+        let Some(mut meta) = self.index.read().await.get(key).cloned() else {
+            return Ok(());
         };
-        entry.input_tokens += usage.input;
-        entry.cached_tokens += usage.cached;
-        entry.output_tokens += usage.output;
+        let op = request_id
+            .map(|id| crate::storage::Op::new(format!("usage:{id}"), &(request_model, usage)))
+            .transpose()?;
+        let version = meta.version;
+        meta.version += 1;
+        meta.input_tokens += usage.input;
+        meta.cached_tokens += usage.cached;
+        meta.output_tokens += usage.output;
         if usage.context > 0 {
-            entry.metrics.estimate_vs_provider_delta += usage.context as i64 - entry.tokens as i64;
-            entry.context_usage = Some(usage.context);
-            entry.context_source = "usage";
-            entry.cache_samples += 1;
-            entry.context_tokens_total = entry
+            meta.metrics.estimate_vs_provider_delta += usage.context as i64 - meta.tokens as i64;
+            meta.context_usage = Some(usage.context);
+            meta.cache_samples += 1;
+            meta.context_tokens_total = meta
                 .context_tokens_total
                 .saturating_add(usage.context as u64);
         }
-        if entry.model.is_none() {
-            entry.model = request_model.map(str::to_string);
+        if meta.model.is_none() {
+            meta.model = request_model.map(str::to_string);
         }
-        entry.last_seen = now_ms();
-        self.save_metrics(key, guard).await;
+        meta.last_seen = now_ms();
+        let db = self.db.clone();
+        let index = self.index.clone();
+        tokio::spawn(async move {
+            if let Some(db) = db {
+                let change = crate::storage::Change {
+                    key: meta.key.clone(),
+                    version,
+                    op,
+                    meta: serde_json::to_vec(&meta).map_err(|e| e.to_string())?,
+                    ..Default::default()
+                };
+                if let Commit::Replay(_) = db.commit(change).await? {
+                    return Ok(());
+                }
+            }
+            if let Some(entry) = guard.as_mut() {
+                entry.sync_usage(&meta);
+            }
+            index.write().await.insert(meta.key.clone(), meta);
+            Ok(())
+        })
+        .await
+        .map_err(|e| e.to_string())?
     }
 
     /// Directory for the per-request usage ledger.  `None` for an in-memory
@@ -4691,8 +4748,10 @@ mod tests {
                     output: 5,
                     context: 1000,
                 },
+                None,
             )
-            .await;
+            .await
+            .unwrap();
         store
             .record_usage(
                 "hit-rate",
@@ -4703,8 +4762,10 @@ mod tests {
                     output: 1,
                     context: 100,
                 },
+                None,
             )
-            .await;
+            .await
+            .unwrap();
         let stats = store.stats_json().await;
         let row = stats["sessions"]
             .as_array()
@@ -4739,7 +4800,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn session_survives_a_restart_through_snapshots() {
+    async fn usage_replays_after_restart_without_loading_history() {
+        let usage = Usage {
+            input: 120,
+            cached: 40,
+            output: 8,
+            context: 120,
+        };
         let body = json!({
             "messages": [{"role": "user", "content": [{"type": "text", "text": "hello persistence"}]}]
         });
@@ -4757,17 +4824,9 @@ mod tests {
                 )
                 .await;
             store
-                .record_usage(
-                    "restart-key",
-                    Some("gpt-test"),
-                    Usage {
-                        input: 120,
-                        cached: 40,
-                        output: 8,
-                        context: 120,
-                    },
-                )
-                .await;
+                .record_usage("restart-key", Some("gpt-test"), usage, Some("bill"))
+                .await
+                .unwrap();
             let status = store.status_json("restart-key").await.unwrap();
             assert_eq!(status["requests"], 1);
             assert_eq!(status["contextTokens"], 120);
@@ -4775,6 +4834,12 @@ mod tests {
         }
         {
             let store = Store::with_dir(dir.clone()).await;
+            store
+                .record_usage("restart-key", Some("gpt-test"), usage, Some("bill"))
+                .await
+                .unwrap();
+            assert_eq!(store.index.read().await["restart-key"].input_tokens, 120);
+            assert_eq!(store.inner.lock().await.bytes, 0);
             let status = store
                 .status_json("restart-key")
                 .await
