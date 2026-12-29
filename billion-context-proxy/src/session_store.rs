@@ -814,37 +814,48 @@ impl Store {
         })
     }
 
-    // Do not leave speculative state in the cache on error or cancellation.
-    async fn persist(&self, key: &str, slot: &mut Option<Entry>) -> Result<(), String> {
+    // Once queued the writer can outlive the requesting connection. Keep the
+    // session locked through publication, even if that connection disappears.
+    async fn persist(
+        &self,
+        key: &str,
+        mut slot: OwnedMutexGuard<Option<Entry>>,
+    ) -> Result<(), String> {
         let mut entry = slot.take().unwrap();
         let meta = Self::meta_from_entry(key, &entry);
-        if let Some(db) = &self.db {
+        if let Some(db) = self.db.clone() {
             let project =
                 entry.history.replace || entry.history.coverage_changed(entry.session.state());
             let change = if project {
                 let id = key.to_owned();
                 let meta = meta.clone();
+                let reader = db.clone();
                 let (updated, change) = tokio::task::spawn_blocking(move || {
-                    let change = entry.change(&id, &meta);
-                    (entry, change)
+                    let change = entry.change(&id, &meta)?;
+                    entry.compact(reader.as_ref())?;
+                    Ok::<_, String>((entry, change))
                 })
                 .await
-                .map_err(|e| e.to_string())?;
+                .map_err(|e| e.to_string())??;
                 entry = updated;
-                change?
+                change
             } else {
                 entry.change(key, &meta)?
             };
-            match db.commit(change).await? {
-                Commit::Applied => (),
-                Commit::Replay(_) => return Err("operation already committed".into()),
-            }
-            if project {
-                entry.compact(db.as_ref())?;
-            }
-        } else {
-            entry.version += 1;
+            let index = self.index.clone();
+            return tokio::spawn(async move {
+                match db.commit(change).await? {
+                    Commit::Applied => (),
+                    Commit::Replay(_) => return Err("operation already committed".into()),
+                }
+                index.write().await.insert(meta.key.clone(), meta);
+                *slot = Some(entry);
+                Ok(())
+            })
+            .await
+            .map_err(|e| e.to_string())?;
         }
+        entry.version += 1;
         self.index.write().await.insert(key.to_owned(), meta);
         *slot = Some(entry);
         Ok(())
@@ -981,14 +992,14 @@ impl Store {
             }
         };
         let result = f(guard.as_mut().unwrap());
-        if let Err(e) = self.persist(key, &mut guard).await {
+        if let Err(e) = self.persist(key, guard).await {
             eprintln!("session commit failed: {e}");
             return T::default();
         }
         result
     }
 
-    async fn save_metrics(&self, key: &str, slot: &mut Option<Entry>) {
+    async fn save_metrics(&self, key: &str, slot: OwnedMutexGuard<Option<Entry>>) {
         if let Err(e) = self.persist(key, slot).await {
             eprintln!("session {key} commit failed: {e}");
         }
@@ -1105,7 +1116,7 @@ impl Store {
             model,
             force_prune,
         );
-        self.persist(key, &mut guard).await?;
+        self.persist(key, guard).await?;
         Ok(prepared)
     }
 
@@ -1331,7 +1342,7 @@ impl Store {
             entry.last_nudge = None;
             entry.nudge_pending = false;
             entry.nudge_ignored_counted = false;
-            self.save_metrics(key, &mut guard).await;
+            self.save_metrics(key, guard).await;
         }
     }
 
@@ -1405,7 +1416,7 @@ impl Store {
         entry.metrics.fallback_attempts += 1;
         entry.metrics.fallback_last_reason = reason.to_string();
         let requests = entry.requests;
-        self.persist(key, &mut guard).await.ok()?;
+        self.persist(key, guard).await.ok()?;
         Some(FallbackPlan {
             reason,
             ranges,
@@ -1555,7 +1566,7 @@ impl Store {
         entry.fallback_in_flight = false;
         entry.metrics.fallback_failures += 1;
         entry.metrics.fallback_last_reason = format!("{reason}:failed");
-        self.save_metrics(key, &mut guard).await;
+        self.save_metrics(key, guard).await;
     }
 
     // ---- Phase 3.1: speculative folds of already-consumed blocks ----------
@@ -1603,7 +1614,7 @@ impl Store {
         entry.speculation = Some(plan.clone());
         entry.speculation_last_requests = Some(entry.requests);
         entry.metrics.speculation_started += 1;
-        self.persist(key, &mut guard).await.ok()?;
+        self.persist(key, guard).await.ok()?;
         Some(plan)
     }
 
@@ -1621,7 +1632,7 @@ impl Store {
         entry.speculation_in_flight = false;
         entry.speculation = None;
         entry.metrics.speculation_discarded += 1;
-        self.save_metrics(key, &mut guard).await;
+        self.save_metrics(key, guard).await;
     }
 
     /// Task 2: reserve one automatic summary dispatch before the chain is
@@ -1668,14 +1679,14 @@ impl Store {
         if let Some(reason) = refusal {
             entry.summary_budget.refused += 1;
             entry.summary_budget.last_refusal = Some(reason.clone());
-            self.persist(key, &mut guard).await?;
+            self.persist(key, guard).await?;
             return Err(reason);
         }
         entry.summary_budget.calls += 1;
         if speculative {
             entry.summary_budget.speculation_calls += 1;
         }
-        self.persist(key, &mut guard).await
+        self.persist(key, guard).await
     }
 
     /// Task 2: charge the tokens/calls one chain batch actually used. The
@@ -1700,7 +1711,7 @@ impl Store {
         entry.summary_budget.input_tokens += batch.input_tokens;
         entry.summary_budget.output_tokens += batch.output_tokens;
         entry.summary_budget.estimated_calls += batch.estimated_calls;
-        self.save_metrics(key, &mut guard).await;
+        self.save_metrics(key, guard).await;
     }
 
     /// Adopt the candidate: re-derive the block signatures under the lock and
@@ -2437,7 +2448,7 @@ impl Store {
             }
             other => (format!("[unknown tool: {other}]"), Some("refused"), None),
         })();
-        if write && let Err(e) = self.persist(key, &mut guard).await {
+        if write && let Err(e) = self.persist(key, guard).await {
             return (e, Some("storage_error"), None);
         }
         result
@@ -2480,7 +2491,7 @@ impl Store {
             entry.model = request_model.map(str::to_string);
         }
         entry.last_seen = now_ms();
-        self.save_metrics(key, &mut guard).await;
+        self.save_metrics(key, guard).await;
     }
 
     /// Directory for the per-request usage ledger.  `None` for an in-memory
