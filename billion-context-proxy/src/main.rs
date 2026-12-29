@@ -34,20 +34,19 @@ mod anthropic;
 mod artifact;
 mod build_id;
 mod d1b_runner;
-mod db;
-mod redb_store;
-mod storage;
 mod dsh_compaction;
 mod message_record;
 mod openai;
 mod pricing;
 mod prune;
+mod redb_store;
 #[cfg(test)]
 mod replay;
-mod session_report;
-mod session_store;
 #[cfg(test)]
 mod session_bench;
+mod session_report;
+mod session_store;
+mod storage;
 mod summarizer;
 mod summary_carry;
 #[cfg(test)]
@@ -839,7 +838,16 @@ async fn forward_handler(
             {
                 eprintln!("[billion-context-proxy] {note}");
             }
-            let (prepared, trace) = maybe_prepare(&state, &target, &headers, payload).await;
+            let (prepared, trace) = match maybe_prepare(&state, &target, &headers, payload).await {
+                Ok(result) => result,
+                Err(e) => {
+                    return (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        format!("session storage: {e}"),
+                    )
+                        .into_response();
+                }
+            };
             prepare_trace = trace;
             if target_has_model_wire(&target) {
                 if let Ok(body) = serde_json::from_slice::<Value>(&prepared) {
@@ -853,7 +861,10 @@ async fn forward_handler(
                                 .and_then(|value| value.to_str().ok())
                                 .map(str::to_string)
                         });
-                    usage_meta = Some((conversation_key(&headers, &body), model));
+                    let key = conversation_key(&headers, &body);
+                    if !key.is_empty() {
+                        usage_meta = Some((key, model));
+                    }
                 }
             }
             prepared
@@ -1180,34 +1191,31 @@ async fn maybe_prepare(
     target: &str,
     headers: &HeaderMap,
     payload: Bytes,
-) -> (Bytes, Option<PrepareTrace>) {
+) -> Result<(Bytes, Option<PrepareTrace>), String> {
     let protocol = if target.contains("/chat/completions") {
         "openai"
     } else {
         "anthropic"
     };
     if state.passthrough || !target_has_model_wire(target) {
-        return (payload, None);
+        return Ok((payload, None));
     }
-    let Ok(mut body) = serde_json::from_slice::<Value>(&payload) else {
-        return (
-            payload,
+    let unchanged = || {
+        (
+            payload.clone(),
             Some(PrepareTrace {
                 protocol,
                 prune: None,
             }),
-        );
+        )
     };
-    if body.get("messages").and_then(Value::as_array).is_none() {
-        return (
-            payload,
-            Some(PrepareTrace {
-                protocol,
-                prune: None,
-            }),
-        );
-    }
+    let Ok(mut body) = serde_json::from_slice::<Value>(&payload) else {
+        return Ok(unchanged());
+    };
     let key = conversation_key(headers, &body);
+    if body.get("messages").and_then(Value::as_array).is_none() || key.is_empty() {
+        return Ok(unchanged());
+    }
     let plugin_mode = headers.contains_key("x-bili-plugin");
     let model = headers
         .get("x-bili-plugin-model")
@@ -1233,7 +1241,7 @@ async fn maybe_prepare(
         let converted = openai::to_core(&body);
         let prepared = state
             .sessions
-            .prepare_with_budget(
+            .try_prepare(
                 &key,
                 context_limit,
                 &converted.messages,
@@ -1241,7 +1249,7 @@ async fn maybe_prepare(
                 fixed_overhead,
                 model.clone(),
             )
-            .await;
+            .await?;
         // Phase 3.2: the routed model's policy also owns the compress knobs.
         if let Some(policy) = policy_for(model.as_deref()) {
             state
@@ -1276,13 +1284,13 @@ async fn maybe_prepare(
             Ok(bytes) => Bytes::from(bytes),
             Err(_) => payload,
         };
-        return (
+        return Ok((
             payload,
             Some(PrepareTrace {
                 protocol: "openai",
                 prune: prepared.prune,
             }),
-        );
+        ));
     }
     let raw_input = anthropic::estimate_message_tokens(&body) as u32;
     let mut fixed_overhead = (anthropic::estimate_fixed_overhead(&body) as u32).saturating_add(800);
@@ -1299,19 +1307,13 @@ async fn maybe_prepare(
             if state.debug {
                 eprintln!("[billion-context-proxy] anthropic wire rejected by adapter: {err}");
             }
-            return (
-                payload,
-                Some(PrepareTrace {
-                    protocol,
-                    prune: None,
-                }),
-            );
+            return Ok(unchanged());
         }
     };
     let routed_model = model.clone();
     let prepared = state
         .sessions
-        .prepare_with_budget(
+        .try_prepare(
             &key,
             context_limit,
             &converted.messages,
@@ -1319,7 +1321,7 @@ async fn maybe_prepare(
             fixed_overhead,
             model,
         )
-        .await;
+        .await?;
     // Phase 3.2: apply the routed model's compress knobs to this conversation.
     if let Some(policy) = policy_for(routed_model.as_deref()) {
         state
@@ -1363,13 +1365,13 @@ async fn maybe_prepare(
         Ok(bytes) => Bytes::from(bytes),
         Err(_) => payload,
     };
-    (
+    Ok((
         payload,
         Some(PrepareTrace {
             protocol: "anthropic",
             prune: prepared.prune,
         }),
-    )
+    ))
 }
 
 fn target_has_model_wire(target: &str) -> bool {
@@ -1426,8 +1428,9 @@ fn conversation_key(headers: &HeaderMap, body: &Value) -> String {
     body.get("metadata")
         .and_then(|meta| meta.get("user_id"))
         .and_then(Value::as_str)
-        .map(str::to_string)
-        .unwrap_or_else(|| "wire-default".to_string())
+        .unwrap_or_default()
+        .trim()
+        .to_string()
 }
 
 /// Phase 3.2: read `modelPolicies` from the proxy config for this model.
@@ -1708,6 +1711,13 @@ async fn plugin_tool_handler(
         .and_then(Value::as_str)
         .map(str::to_string)
         .unwrap_or_else(|| conversation_key(&headers, &parsed));
+    if key.trim().is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            axum::Json(json!({"ok": false, "error": "missing conversation ID"})),
+        )
+            .into_response();
+    }
     // Tool calls arrive without `x-bili-plugin-context-window`; falling back to
     // the bare default would rebuild the whole session inside `with_entry`
     // (refs/folds/token counters cleared), which makes every ref the nudge just
@@ -1748,6 +1758,13 @@ async fn plugin_tool_handler(
     // `[unknown tool]` fallback and report `refused`.
     let args = external_summary_args(&state, &key, canonical, args).await;
     let (text, outcome, blocks) = state.sessions.tool(&key, limit, canonical, &args).await;
+    if outcome == Some("storage_error") {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            axum::Json(json!({"ok": false, "error": text})),
+        )
+            .into_response();
+    }
     let mut reply = json!({
         "ok": true,
         "tool": tool,
@@ -2704,7 +2721,7 @@ async fn main() {
         std::process::exit(d1b_runner::exit_code(&report));
     }
     if opts.cleanup_artifacts {
-        let store = session_store::Store::with_dir(sessions_dir().join("rust-sessions")).await;
+        let store = session_store::Store::with_dir(sessions_dir().join("redb-sessions")).await;
         match store.cleanup_artifacts_default().await {
             Ok(report) => {
                 println!(
@@ -2778,7 +2795,7 @@ async fn main() {
         parent_pid,
         watchers: Mutex::new(initial_watchers),
         shutdown_tx: shutdown_tx.clone(),
-        sessions: session_store::Store::with_dir(sessions_dir.join("rust-sessions"))
+        sessions: session_store::Store::with_dir(sessions_dir.join("redb-sessions"))
             .await
             .with_compress_settings(&compress),
         upstream: Mutex::new(env_str("BILI_UPSTREAM")),

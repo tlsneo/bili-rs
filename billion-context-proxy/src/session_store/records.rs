@@ -1,0 +1,306 @@
+//! Storage layout. Message positions and assigned refs are separate: after an
+//! edit, a position may change but a previously issued ref must never move.
+use super::*;
+use crate::message_record::{self, MessageRecord};
+use crate::storage::{Change, Result, Storage};
+use billion_context::{Generation, MessageId, MsgRef};
+use std::collections::HashSet;
+
+const CONTROL: u8 = 0;
+const MESSAGE: u8 = 1;
+const REFERENCE: u8 = 2;
+const BLOCK: u8 = 3;
+const FLAGS: u8 = 4;
+const FOLDS: u8 = 5;
+
+fn err(e: impl std::fmt::Display) -> String {
+    e.to_string()
+}
+fn put(change: &mut Change, kind: u8, seq: u64, value: &impl Serialize) -> Result<()> {
+    change
+        .records
+        .push((kind, seq, serde_json::to_vec(value).map_err(err)?));
+    Ok(())
+}
+
+// Coverage and summary are immutable. A turn only changes these five fields.
+type Flags = (bool, bool, bool, u32, Generation);
+fn flags(b: &Block) -> Flags {
+    (
+        b.active,
+        b.expanded,
+        b.restored_inline,
+        b.survived,
+        b.generation,
+    )
+}
+
+#[derive(Default)]
+pub(super) struct History {
+    pub replace: bool,
+    pub rows: Vec<MessageRecord>,
+    cursor: u32,
+    blocks: Vec<Flags>,
+    pub pending: Change,
+    pub reset: bool,
+}
+
+impl History {
+    pub fn messages(&mut self, messages: &[Message], append: bool) -> Result<()> {
+        let start = if append { self.rows.len() } else { 0 };
+        for (i, message) in messages.iter().enumerate() {
+            let pos = start + i;
+            let row = MessageRecord::new(message);
+            if self.rows.get(pos) == Some(&row) {
+                continue;
+            }
+            put(&mut self.pending, MESSAGE, pos as u64, &row)?;
+            self.pending
+                .blobs
+                .push((row.hash, message_record::encode(message)?));
+            if pos < self.rows.len() {
+                self.rows[pos] = row;
+            } else {
+                self.rows.push(row);
+            }
+        }
+        let len = start + messages.len();
+        for i in len..self.rows.len() {
+            self.pending.records.push((MESSAGE, i as u64, vec![]));
+        }
+        self.rows.truncate(len);
+        Ok(())
+    }
+
+    pub fn coverage_changed(&self, state: &State) -> bool {
+        self.reset
+            || self.blocks.len() != state.blocks.len()
+            || self
+                .blocks
+                .iter()
+                .zip(&state.blocks)
+                .any(|(old, b)| old.0 != b.active)
+    }
+
+    fn kernel(&mut self, state: &State) -> Result<bool> {
+        let mut folds_changed = self.reset || self.blocks.len() != state.blocks.len();
+        let cursor = state.refs.cursor_hint();
+        if std::mem::take(&mut self.reset) {
+            for i in cursor.max(1)..self.cursor {
+                self.pending.records.push((REFERENCE, i as u64, vec![]));
+            }
+            for i in 0..self.blocks.len() {
+                for kind in [BLOCK, FLAGS] {
+                    self.pending.records.push((kind, i as u64, vec![]));
+                }
+            }
+            self.cursor = 0;
+            self.blocks.clear();
+        }
+        for i in self.cursor.max(1)..cursor {
+            let r = MsgRef::new(i).unwrap();
+            put(
+                &mut self.pending,
+                REFERENCE,
+                i as u64,
+                &(state.refs.raw_of(r).unwrap(), state.token_snapshot.get(&r)),
+            )?;
+        }
+        self.cursor = cursor;
+        for (i, block) in state.blocks.iter().enumerate() {
+            let f = flags(block);
+            if i == self.blocks.len() {
+                put(&mut self.pending, BLOCK, i as u64, block)?;
+                self.blocks.push(f);
+            } else if self.blocks[i] != f {
+                folds_changed |= self.blocks[i].0 != f.0;
+                put(&mut self.pending, FLAGS, i as u64, &f)?;
+                self.blocks[i] = f;
+            }
+        }
+        Ok(folds_changed)
+    }
+}
+
+impl Entry {
+    pub(super) fn change(&mut self, key: &str, meta: &SnapshotMeta) -> Result<Change> {
+        let replace = std::mem::take(&mut self.history.replace);
+        if replace {
+            self.history.messages(&self.last_messages, false)?;
+        }
+        let state = self.session.state();
+        let changed = self.history.kernel(state)?;
+        let mut change = std::mem::take(&mut self.history.pending);
+        change.key = key.to_owned();
+        change.version = self.version;
+        self.version += 1;
+        change.meta = serde_json::to_vec(meta).map_err(err)?;
+        if changed {
+            put(
+                &mut change,
+                FOLDS,
+                0,
+                &(&self.fold_archives, &self.fold_events),
+            )?;
+        }
+        let control = (
+            &self,
+            &state.nudge,
+            &state.stats,
+            &state.protected_refs,
+            &state.dead_refs,
+            &state.swept_orphan_call_ids,
+            state.pending_orphan_sweep_min_ref,
+            state.next_block,
+            state.next_run,
+        );
+        put(&mut change, CONTROL, 0, &control)?;
+        Ok(change)
+    }
+
+    pub(super) fn compact(&mut self, db: &dyn Storage) -> Result<()> {
+        if self.history.rows.len() == self.last_messages.len() {
+            if self.session.state().active_blocks().next().is_some() {
+                let mut active = self.active_positions().into_iter().peekable();
+                let mut i = 0;
+                self.last_messages.retain(|_| {
+                    let keep = active.next_if_eq(&i).is_some();
+                    i += 1;
+                    keep
+                });
+            }
+            Ok(())
+        } else {
+            self.load_active(db)
+        }
+    }
+}
+
+impl Store {
+    pub(super) fn read_entry(&self, db: &dyn Storage, key: &str) -> Result<Entry> {
+        let read = |kind| db.read(key, kind, 0, u64::MAX);
+        let (_, bytes) = read(CONTROL)?.pop().ok_or("missing session control")?;
+        let mut state = State::new();
+        let mut entry: Entry;
+        (
+            entry,
+            state.nudge,
+            state.stats,
+            state.protected_refs,
+            state.dead_refs,
+            state.swept_orphan_call_ids,
+            state.pending_orphan_sweep_min_ref,
+            state.next_block,
+            state.next_run,
+        ) = serde_json::from_slice(&bytes).map_err(err)?;
+        if let Some((_, bytes)) = read(FOLDS)?.pop() {
+            (entry.fold_archives, entry.fold_events) =
+                serde_json::from_slice(&bytes).map_err(err)?;
+        }
+        for (index, bytes) in read(REFERENCE)? {
+            let r = MsgRef::new(index as u32).ok_or("invalid stored reference")?;
+            let (id, tokens): (MessageId, Option<u32>) =
+                serde_json::from_slice(&bytes).map_err(err)?;
+            state.refs.restore(id, r);
+            if let Some(n) = tokens {
+                state.token_snapshot.insert(r, n);
+            }
+        }
+        for (_, bytes) in read(BLOCK)? {
+            state
+                .blocks
+                .push(serde_json::from_slice(&bytes).map_err(err)?);
+        }
+        for (index, bytes) in read(FLAGS)? {
+            let b = state
+                .blocks
+                .get_mut(index as usize)
+                .ok_or("missing block")?;
+            (
+                b.active,
+                b.expanded,
+                b.restored_inline,
+                b.survived,
+                b.generation,
+            ) = serde_json::from_slice(&bytes).map_err(err)?;
+        }
+        entry.history.cursor = state.refs.cursor_hint();
+        entry.history.blocks = state.blocks.iter().map(flags).collect();
+        for (_, bytes) in read(MESSAGE)? {
+            entry
+                .history
+                .rows
+                .push(serde_json::from_slice(&bytes).map_err(err)?);
+        }
+        let covered: HashSet<_> = state
+            .blocks
+            .iter()
+            .filter(|b| b.active)
+            .flat_map(|b| b.effective.iter().map(MessageId::base))
+            .collect();
+        for row in &entry.history.rows {
+            if covered.contains(row.message.id.base()) {
+                state
+                    .content_index
+                    .insert(row.fingerprint, row.message.id.clone());
+            }
+        }
+        entry.session = self.new_session(entry.context_limit);
+        *entry.session.state_mut() = state;
+        entry.load_active(db)?;
+        entry.session.restore_view(&entry.last_messages);
+        entry.context_source = if entry.context_usage.is_some() {
+            "usage"
+        } else {
+            "estimate"
+        };
+        if entry.fold_journal.iter().any(|j| j.phase != "end") {
+            entry.metrics.fold_journal_recovered += 1;
+        }
+        Ok(entry)
+    }
+}
+
+impl Entry {
+    // Keep the opening user and one anchor per block in transcript order. The
+    // kernel replaces each anchor with the same carrier as on a full resend.
+    fn active_positions(&self) -> Vec<usize> {
+        let mut owners = HashMap::new();
+        for b in self.session.state().active_blocks() {
+            for id in &b.effective {
+                owners.entry(id.base()).or_insert(b.id);
+            }
+        }
+        let first = self
+            .history
+            .rows
+            .iter()
+            .position(|r| r.message.role == Role::User);
+        let mut seen = HashSet::new();
+        self.history
+            .rows
+            .iter()
+            .enumerate()
+            .filter_map(|(i, r)| {
+                (Some(i) == first
+                    || owners
+                        .get(r.message.id.base())
+                        .is_none_or(|id| seen.insert(*id)))
+                .then_some(i)
+            })
+            .collect()
+    }
+
+    pub(super) fn load_active(&mut self, db: &dyn Storage) -> Result<()> {
+        let positions = self.active_positions();
+        let mut messages = Vec::with_capacity(positions.len());
+        for chunk in positions.chunks(256) {
+            let hashes: Vec<_> = chunk.iter().map(|&i| self.history.rows[i].hash).collect();
+            for (&i, bytes) in chunk.iter().zip(db.blobs(&hashes)?) {
+                messages.push(self.history.rows[i].decode(&bytes)?);
+            }
+        }
+        self.last_messages = messages;
+        Ok(())
+    }
+}

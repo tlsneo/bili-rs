@@ -3,12 +3,15 @@
 //! The host learns the conversation id from the
 //! `x-bili-plugin-conversation` header every turn and re-projects the body
 //! through the current kernel state. Session state lives here, keyed by that
-//! id. By default `rust-sessions/sessions.db` stores the kernel state and
-//! host counters together so a restart resumes folds and refs.
+//! id. Only the lightweight session index is opened at startup.
+
+mod records;
+use crate::storage::{Commit, Storage};
+use tokio::sync::OwnedMutexGuard;
 
 use std::collections::HashMap;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -454,13 +457,23 @@ pub struct SummaryBudgetUsage {
     pub last_refusal: Option<String>,
 }
 
+fn empty_session() -> Session {
+    Session::new(Config::new(crate::DEFAULT_CONTEXT_LIMIT))
+}
+
+#[derive(Serialize, Deserialize)]
 pub struct Entry {
+    version: u64,
+    #[serde(skip)]
+    history: records::History,
+    #[serde(skip, default = "empty_session")]
     session: Session,
     context_limit: u32,
     pub tokens: u32,
     pub ranges: Vec<billion_context::Range>,
     pub last_nudge: Option<String>,
     pub last_seen: u64,
+    #[serde(skip)]
     pub last_messages: Vec<billion_context::Message>,
     pub requests: u64,
     pub model: Option<String>,
@@ -487,9 +500,11 @@ pub struct Entry {
     /// The provider-reported prompt total of the latest response. When present
     /// the panel shows the billed number instead of the host's estimate.
     pub context_usage: Option<u32>,
+    #[serde(skip)]
     pub context_source: &'static str,
     pub protocol: String,
     pub upstream: String,
+    #[serde(skip)]
     fold_events: Vec<FoldEvent>,
     metrics: CompactionMetrics,
     /// True after a nudge reached the model and before a compress tool call
@@ -507,6 +522,7 @@ pub struct Entry {
     prune_trigger_reason: Option<String>,
     /// Set while the host is waiting for the summarizer chain; keeps a second
     /// request from starting a competing fallback fold on the same range.
+    #[serde(skip)]
     fallback_in_flight: bool,
     /// `requests` at the last fallback attempt. One attempt per growth window:
     /// a summarizer that folded nothing must not be retried on every turn.
@@ -514,12 +530,14 @@ pub struct Entry {
     /// Archived originals of folded spans (P2). Cleared when a window change
     /// rebuilds the kernel session: block ids and refs are re-allocated, so a
     /// stale archive could no longer be addressed safely.
+    #[serde(skip)]
     fold_archives: Vec<FoldArchive>,
     /// P3 §2.2: fold transaction journal + replay receipts. Both are capped and
     /// persisted so a restart can see an unclosed fold and replay a landed call.
     fold_journal: Vec<FoldJournal>,
     fold_receipts: Vec<FoldReceipt>,
     /// True only while the host is inside `apply_compression` for this entry.
+    #[serde(skip)]
     fold_in_flight: bool,
     /// Phase 3.2 per-model overrides; `None` means the kernel default applies.
     /// Kept on the entry (not the kernel config) so a policy edit takes effect
@@ -530,6 +548,7 @@ pub struct Entry {
     window_resets: Vec<WindowReset>,
     /// Phase 3.1: an in-flight speculative fold, and the cooldown cursor that
     /// keeps it from firing on every turn once it has just run.
+    #[serde(skip)]
     speculation_in_flight: bool,
     speculation: Option<SpeculationPlan>,
     speculation_last_requests: Option<u64>,
@@ -543,99 +562,19 @@ type Slot = Arc<Mutex<Option<Entry>>>;
 pub struct Store {
     inner: Arc<Mutex<HashMap<String, Slot>>>,
     index: Arc<RwLock<HashMap<String, SnapshotMeta>>>,
-    db: Option<Arc<crate::db::Db>>,
+    db: Option<Arc<dyn Storage>>,
     dir: Option<Arc<PathBuf>>,
     artifacts: Option<ArtifactStore>,
     prune_policy: PrunePolicy,
     nudge_growth_tokens: Option<u32>,
 }
 
-/// On-disk snapshot. `state` carries the kernel's blocks/refs; the rest keeps
-/// panel counters and the last request shape across a host restart.
-#[derive(Serialize, Deserialize)]
-struct Persisted {
-    version: u32,
-    key: String,
-    context_limit: u32,
-    tokens: u32,
-    last_nudge: Option<String>,
-    last_seen: u64,
-    messages: Vec<Message>,
-    requests: u64,
-    model: Option<String>,
-    input_tokens: u64,
-    cached_tokens: u64,
-    output_tokens: u64,
-    cache_samples: u64,
-    #[serde(default)]
-    context_tokens_total: u64,
-    /// Missing on pre-D-2.2 snapshots => false (denominator history unknown).
-    #[serde(default)]
-    context_tokens_total_complete: bool,
-    context_usage: Option<u32>,
-    protocol: String,
-    upstream: String,
-    #[serde(default)]
-    fold_events: Vec<FoldEvent>,
-    #[serde(default)]
-    metrics: CompactionMetrics,
-    #[serde(default)]
-    nudge_pending: bool,
-    #[serde(default)]
-    nudge_ignored_counted: bool,
-    #[serde(default)]
-    last_prune_requests: Option<u64>,
-    #[serde(default)]
-    last_prune_tokens: Option<u32>,
-    #[serde(default)]
-    raw_input_estimate: Option<u32>,
-    #[serde(default)]
-    effective_projection_estimate: Option<u32>,
-    #[serde(default)]
-    fixed_overhead_estimate: Option<u32>,
-    #[serde(default)]
-    last_projection_estimate: Option<u32>,
-    #[serde(default)]
-    last_raw_input_estimate: Option<u32>,
-    #[serde(default)]
-    prune_trigger_reason: Option<String>,
-    /// Growth-window gate for host-initiated fallback folds. `fallback_in_flight`
-    /// is deliberately not persisted: a restart cannot know whether the chain
-    /// call is still running, so it starts unblocked.
-    #[serde(default)]
-    fallback_last_requests: Option<u64>,
-    #[serde(default)]
-    fold_archives: Vec<FoldArchive>,
-    #[serde(default)]
-    fold_journal: Vec<FoldJournal>,
-    #[serde(default)]
-    fold_receipts: Vec<FoldReceipt>,
-    #[serde(default)]
-    min_compress_range: Option<usize>,
-    #[serde(default)]
-    max_summary_length: Option<usize>,
-    #[serde(default)]
-    window_resets: Vec<WindowReset>,
-    /// A speculative candidate is a convenience, not durable state: a restart
-    /// drops it (the summarizer would have to re-see the blocks anyway).
-    #[serde(default)]
-    speculation: Option<SpeculationPlan>,
-    #[serde(default)]
-    speculation_last_requests: Option<u64>,
-    #[serde(default)]
-    summary_budget: SummaryBudgetUsage,
-    state: State,
-}
-
-const SNAPSHOT_VERSION: u32 = 1;
-const META_VERSION: u32 = 1;
-
 /// Lightweight startup index for a persisted session. The heavy kernel
 /// `State` and `messages` stay on disk until the conversation is actually
 /// touched, so a long history of idle sessions does not inflate RSS.
 #[derive(Clone, Serialize, Deserialize)]
 struct SnapshotMeta {
-    version: u32,
+    version: u64,
     key: String,
     context_limit: u32,
     tokens: u32,
@@ -694,61 +633,38 @@ impl Store {
         self
     }
 
-    /// A store backed by `<dir>/sessions.db`, with the artifact store rooted at
-    /// the same directory. Legacy JSON snapshots in `dir` are imported once, on
-    /// the first open of an empty database.
     pub async fn with_dir(dir: PathBuf) -> Self {
         Self::with_dir_and_policy(dir, PrunePolicy::from_env()).await
     }
 
     pub async fn with_dir_and_policy(dir: PathBuf, prune_policy: PrunePolicy) -> Self {
-        let artifacts = Some(ArtifactStore::new(dir.as_path()));
-        let db_path = dir.join("sessions.db");
-        let db = match crate::db::Db::open(&db_path).await {
-            Ok(db) => Some(Arc::new(db)),
-            Err(error) => {
-                eprintln!(
-                    "[billion-context-proxy] cannot open {}: {error}; falling back to JSON snapshots",
-                    db_path.display()
-                );
-                None
-            }
-        };
-        let store = Self {
-            db,
-            dir: Some(Arc::new(dir)),
-            artifacts,
+        Self::open(&dir, prune_policy)
+            .unwrap_or_else(|err| panic!("cannot open session store {}: {err}", dir.display()))
+    }
+
+    fn open(dir: &std::path::Path, prune_policy: PrunePolicy) -> Result<Self, String> {
+        fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+        let db = crate::redb_store::RedbStore::open(&dir.join("sessions.redb"))?;
+        let mut index = HashMap::new();
+        for bytes in db.index()? {
+            let meta: SnapshotMeta = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
+            index.insert(meta.key.clone(), meta);
+        }
+        Ok(Self {
+            db: Some(Arc::new(db)),
+            dir: Some(Arc::new(dir.to_owned())),
+            artifacts: Some(ArtifactStore::new(dir)),
+            index: Arc::new(RwLock::new(index)),
             prune_policy,
             ..Self::new()
-        };
-        store.load_index().await;
-        store
-    }
-
-    fn snapshot_name(key: &str) -> String {
-        let mut hasher = Sha256::new();
-        hasher.update(key.as_bytes());
-        format!("{}.json", hex::encode(hasher.finalize()))
-    }
-
-    fn meta_name(key: &str) -> String {
-        let mut hasher = Sha256::new();
-        hasher.update(key.as_bytes());
-        format!("{}.meta.json", hex::encode(hasher.finalize()))
-    }
-
-    fn is_meta_path(path: &Path) -> bool {
-        path.file_name()
-            .and_then(|name| name.to_str())
-            .map(|name| name.ends_with(".meta.json"))
-            .unwrap_or(false)
+        })
     }
 
     fn meta_from_entry(key: &str, entry: &Entry) -> SnapshotMeta {
         let status = entry.session.status();
         let econ = session_economics(entry);
         SnapshotMeta {
-            version: META_VERSION,
+            version: entry.version + 1,
             key: key.to_string(),
             context_limit: entry.context_limit,
             tokens: entry.tokens,
@@ -790,308 +706,6 @@ impl Store {
             .with_reconcile(true)
     }
 
-    fn entry_from_snapshot(&self, snapshot: Persisted) -> Entry {
-        let context_limit = snapshot.context_limit.max(1);
-        let mut session = self.new_session(context_limit);
-        *session.state_mut() = snapshot.state;
-        let mut entry = Entry {
-            session,
-            context_limit,
-            tokens: snapshot.tokens,
-            ranges: Vec::new(),
-            last_nudge: snapshot.last_nudge,
-            last_seen: snapshot.last_seen,
-            last_messages: snapshot.messages,
-            requests: snapshot.requests,
-            model: snapshot.model,
-            input_tokens: snapshot.input_tokens,
-            cached_tokens: snapshot.cached_tokens,
-            output_tokens: snapshot.output_tokens,
-            cache_samples: snapshot.cache_samples,
-            context_tokens_total: snapshot.context_tokens_total,
-            context_tokens_total_complete: snapshot.context_tokens_total_complete,
-            context_usage: snapshot.context_usage,
-            context_source: if snapshot.context_usage.is_some() {
-                "usage"
-            } else {
-                "estimate"
-            },
-            protocol: snapshot.protocol,
-            upstream: snapshot.upstream,
-            fold_events: snapshot.fold_events,
-            metrics: snapshot.metrics,
-            nudge_pending: snapshot.nudge_pending,
-            nudge_ignored_counted: snapshot.nudge_ignored_counted,
-            last_prune_requests: snapshot.last_prune_requests,
-            last_prune_tokens: snapshot.last_prune_tokens,
-            raw_input_estimate: snapshot.raw_input_estimate,
-            effective_projection_estimate: snapshot.effective_projection_estimate,
-            fixed_overhead_estimate: snapshot.fixed_overhead_estimate,
-            last_projection_estimate: snapshot.last_projection_estimate,
-            last_raw_input_estimate: snapshot.last_raw_input_estimate,
-            prune_trigger_reason: snapshot.prune_trigger_reason,
-            fallback_in_flight: false,
-            fallback_last_requests: snapshot.fallback_last_requests,
-            fold_archives: snapshot.fold_archives,
-            // P3 §2.2: an entry whose journal never reached `end` is residue of
-            // a crash between apply and snapshot. Count it once and hand the
-            // entry back unblocked; the next compress refuses to fold on top.
-            fold_journal: snapshot.fold_journal,
-            fold_receipts: snapshot.fold_receipts,
-            fold_in_flight: false,
-            min_compress_range: snapshot.min_compress_range,
-            max_summary_length: snapshot.max_summary_length,
-            window_resets: snapshot.window_resets,
-            speculation_in_flight: false,
-            speculation: snapshot.speculation,
-            speculation_last_requests: snapshot.speculation_last_requests,
-            summary_budget: snapshot.summary_budget,
-        };
-        // P3 §2.2: a journal that never reached `end` is the fingerprint of a
-        // crash between `apply_compression` and the snapshot write. Count it
-        // once; the next compress refuses to run on top of it.
-        if entry
-            .fold_journal
-            .iter()
-            .any(|journal| journal.phase != "end")
-        {
-            entry.metrics.fold_journal_recovered += 1;
-        }
-        entry
-    }
-
-    fn write_meta(&self, meta: &SnapshotMeta) {
-        let Some(dir) = self.dir.as_ref() else { return };
-        if fs::create_dir_all(dir.as_ref()).is_err() {
-            return;
-        }
-        let Ok(bytes) = serde_json::to_vec(meta) else {
-            return;
-        };
-        let path = dir.join(Self::meta_name(&meta.key));
-        let temp = path.with_extension("meta.json.tmp");
-        if fs::write(&temp, bytes).is_ok() {
-            let _ = fs::rename(&temp, &path);
-        }
-    }
-
-    /// Build the SQL row for one snapshot. Every aggregated counter comes from
-    /// the metadata document, so `/__bili/stats` never needs the kernel state.
-    fn sql_row_from_meta(meta: &SnapshotMeta, snapshot: Vec<u8>) -> crate::db::SessionRow {
-        crate::db::SessionRow {
-            key: meta.key.clone(),
-            updated_at: meta.last_seen as i64,
-            context_limit: meta.context_limit as i64,
-            tokens: meta.tokens as i64,
-            requests: meta.requests as i64,
-            model: meta.model.clone(),
-            input_tokens: meta.input_tokens as i64,
-            cached_tokens: meta.cached_tokens as i64,
-            output_tokens: meta.output_tokens as i64,
-            cache_samples: meta.cache_samples as i64,
-            context_tokens_total: meta.context_tokens_total as i64,
-            context_tokens_total_complete: meta.context_tokens_total_complete,
-            context_usage: meta.context_usage.map(i64::from),
-            protocol: meta.protocol.clone(),
-            upstream: meta.upstream.clone(),
-            blocks: meta.blocks as i64,
-            active_blocks: meta.active_blocks as i64,
-            tokens_compressed: meta.tokens_compressed as i64,
-            gross_saved: meta.gross_saved,
-            net_saved: meta.net_saved,
-            summary_cost: meta.summary_cost,
-            folded_tokens: meta.folded_tokens as i64,
-            fold_count: meta.fold_count as i64,
-            has_fold_data: meta.has_fold_data,
-            meta_json: serde_json::to_string(meta).unwrap_or_default(),
-            snapshot,
-        }
-    }
-
-    /// Write one conversation. With a database the snapshot and its counters
-    /// land in a single upsert, so a crash cannot separate them. When opening
-    /// the database failed the old JSON files remain the fallback, keeping a
-    /// broken database from silently losing sessions.
-    async fn persist(&self, key: &str, entry: &Entry) {
-        if self.dir.is_none() {
-            self.index
-                .write()
-                .await
-                .insert(key.to_owned(), Self::meta_from_entry(key, entry));
-            return;
-        }
-        let snapshot = Persisted {
-            version: SNAPSHOT_VERSION,
-            key: key.to_string(),
-            context_limit: entry.context_limit,
-            tokens: entry.tokens,
-            last_nudge: entry.last_nudge.clone(),
-            last_seen: entry.last_seen,
-            messages: entry.last_messages.clone(),
-            requests: entry.requests,
-            model: entry.model.clone(),
-            input_tokens: entry.input_tokens,
-            cached_tokens: entry.cached_tokens,
-            output_tokens: entry.output_tokens,
-            cache_samples: entry.cache_samples,
-            context_tokens_total: entry.context_tokens_total,
-            context_tokens_total_complete: entry.context_tokens_total_complete,
-            context_usage: entry.context_usage,
-            protocol: entry.protocol.clone(),
-            upstream: entry.upstream.clone(),
-            fold_events: entry.fold_events.clone(),
-            metrics: entry.metrics.clone(),
-            nudge_pending: entry.nudge_pending,
-            nudge_ignored_counted: entry.nudge_ignored_counted,
-            last_prune_requests: entry.last_prune_requests,
-            last_prune_tokens: entry.last_prune_tokens,
-            raw_input_estimate: entry.raw_input_estimate,
-            effective_projection_estimate: entry.effective_projection_estimate,
-            fixed_overhead_estimate: entry.fixed_overhead_estimate,
-            last_projection_estimate: entry.last_projection_estimate,
-            last_raw_input_estimate: entry.last_raw_input_estimate,
-            prune_trigger_reason: entry.prune_trigger_reason.clone(),
-            fallback_last_requests: entry.fallback_last_requests,
-            fold_archives: entry.fold_archives.clone(),
-            fold_journal: entry.fold_journal.clone(),
-            fold_receipts: entry.fold_receipts.clone(),
-            min_compress_range: entry.min_compress_range,
-            max_summary_length: entry.max_summary_length,
-            window_resets: entry.window_resets.clone(),
-            speculation: entry.speculation.clone(),
-            speculation_last_requests: entry.speculation_last_requests,
-            summary_budget: entry.summary_budget.clone(),
-            state: entry.session.state().clone(),
-        };
-        let Ok(bytes) = serde_json::to_vec(&snapshot) else {
-            return;
-        };
-        let meta = Self::meta_from_entry(key, entry);
-        if let Some(db) = self.db.as_ref() {
-            let row = Self::sql_row_from_meta(&meta, bytes);
-            match db.upsert(&row).await {
-                Ok(()) => {
-                    self.index.write().await.insert(key.to_string(), meta);
-                }
-                Err(error) => {
-                    eprintln!("[billion-context-proxy] cannot persist session to SQLite: {error}");
-                }
-            }
-            return;
-        }
-        let Some(dir) = self.dir.as_ref() else { return };
-        if fs::create_dir_all(dir.as_ref()).is_err() {
-            return;
-        }
-        let path = dir.join(Self::snapshot_name(key));
-        let temp = path.with_extension("json.tmp");
-        let written = fs::write(&temp, bytes).is_ok() && fs::rename(&temp, &path).is_ok();
-        if written {
-            self.write_meta(&meta);
-            self.index.write().await.insert(key.to_string(), meta);
-        }
-    }
-
-    /// Rebuild the startup index. A populated database is authoritative; an
-    /// empty one with JSON snapshots present is the upgrade path.
-    async fn load_index(&self) {
-        let mut index: HashMap<String, SnapshotMeta> = HashMap::new();
-        let mut imported = false;
-        if let Some(db) = self.db.as_ref() {
-            match db.meta_json_all().await {
-                Ok(documents) => {
-                    for document in documents {
-                        let Ok(meta) = serde_json::from_str::<SnapshotMeta>(&document) else {
-                            continue;
-                        };
-                        if meta.version <= META_VERSION {
-                            index.insert(meta.key.clone(), meta);
-                        }
-                    }
-                }
-                Err(error) => {
-                    eprintln!(
-                        "[billion-context-proxy] cannot read the session index from SQLite: {error}"
-                    );
-                }
-            }
-            if index.is_empty() {
-                imported = true;
-                index = self.import_legacy_snapshots().await;
-            }
-        } else {
-            imported = true;
-            index = self.import_legacy_snapshots().await;
-        }
-        if imported && !index.is_empty() {
-            eprintln!(
-                "[billion-context-proxy] imported {} legacy session snapshot(s)",
-                index.len()
-            );
-        }
-        *self.index.write().await = index;
-    }
-
-    /// One-time import of the pre-SQLite layout. Rows are upserted when a
-    /// database is open; the source files are left untouched so a downgrade
-    /// still finds them.
-    async fn import_legacy_snapshots(&self) -> HashMap<String, SnapshotMeta> {
-        let mut index: HashMap<String, SnapshotMeta> = HashMap::new();
-        let Some(dir) = self.dir.as_ref() else {
-            return index;
-        };
-        let Ok(entries) = fs::read_dir(dir.as_ref()) else {
-            return index;
-        };
-        let mut snapshots: Vec<PathBuf> = Vec::new();
-        for file in entries.flatten() {
-            let path = file.path();
-            if path.extension().and_then(|e| e.to_str()) != Some("json") {
-                continue;
-            }
-            if Self::is_meta_path(&path) {
-                let Ok(text) = fs::read_to_string(&path) else {
-                    continue;
-                };
-                let Ok(meta) = serde_json::from_str::<SnapshotMeta>(&text) else {
-                    continue;
-                };
-                if meta.version <= META_VERSION {
-                    index.insert(meta.key.clone(), meta);
-                }
-            } else {
-                snapshots.push(path);
-            }
-        }
-        for path in snapshots {
-            let Ok(text) = fs::read_to_string(&path) else {
-                continue;
-            };
-            let Ok(snapshot) = serde_json::from_str::<Persisted>(&text) else {
-                continue;
-            };
-            if snapshot.version > SNAPSHOT_VERSION {
-                continue;
-            }
-            let key = snapshot.key.clone();
-            if index.contains_key(&key) {
-                continue;
-            }
-            let entry = self.entry_from_snapshot(snapshot);
-            let meta = Self::meta_from_entry(&key, &entry);
-            if let Some(db) = self.db.as_ref() {
-                let row = Self::sql_row_from_meta(&meta, text.into_bytes());
-                if let Err(error) = db.upsert(&row).await {
-                    eprintln!(
-                        "[billion-context-proxy] cannot import legacy snapshot {key}: {error}"
-                    );
-                }
-            }
-            index.insert(key, meta);
-        }
-        index
-    }
-
     pub(crate) fn artifact_ids_in_text(text: &str) -> Vec<String> {
         let mut ids = Vec::new();
         for segment in text.split("[artifact ").skip(1) {
@@ -1106,140 +720,45 @@ impl Store {
         ids
     }
 
-    fn protect_messages(messages: &[Message], protection: &mut ArtifactProtection) {
-        for message in messages {
-            protection.protect_message(message.id.as_str().to_string());
-            if let Content::ToolResult { content, .. } = &message.content {
-                for artifact_id in Self::artifact_ids_in_text(content) {
-                    protection.protect_artifact(artifact_id);
-                }
-            }
-        }
-    }
-
-    /// Collect every reference that could make an artifact live: all message
-    /// ids in the in-memory and on-disk sessions, plus every `[artifact a_…]`
-    /// stub in those messages. If any snapshot cannot be read or parsed,
-    /// `complete=false` and cleanup must refuse to delete anything.
     pub async fn artifact_protection(&self) -> ArtifactProtection {
         let mut protection = ArtifactProtection::complete();
-        {
-            let slots: Vec<_> = self.inner.lock().await.values().cloned().collect();
-            for slot in slots {
-                let guard = slot.lock().await;
-                let Some(entry) = guard.as_ref() else {
-                    continue;
-                };
-                Self::protect_messages(&entry.last_messages, &mut protection);
-                // A folded span's archive is addressed by block id, so it is
-                // usually absent from `last_messages`; keep it alive explicitly.
-                for archive in &entry.fold_archives {
-                    protection.protect_artifact(archive.artifact_id.clone());
-                }
-                // A fresh-window reset drops the block ids but not the archive
-                // bodies; the receipt keeps them reachable and protected.
-                for reset in &entry.window_resets {
-                    for artifact in &reset.artifacts {
-                        protection.protect_artifact(artifact.clone());
-                    }
-                }
-            }
-        }
-        let Some(dir) = self.dir.as_ref() else {
-            return protection;
-        };
-        if let Some(db) = self.db.as_ref() {
-            let keys: Vec<String> = self.index.read().await.keys().cloned().collect();
-            for key in keys {
-                match db.snapshot(&key).await {
-                    Ok(Some(bytes)) => match serde_json::from_slice::<Persisted>(&bytes) {
-                        Ok(snapshot) if snapshot.version <= SNAPSHOT_VERSION => {
-                            Self::protect_snapshot(&snapshot, &mut protection);
-                        }
-                        // A future schema may carry references this build
-                        // cannot recognize. Refusing cleanup is safer.
-                        Ok(_) => protection.complete = false,
-                        Err(_) => protection.complete = false,
-                    },
-                    // An indexed session without a body is covered by the
-                    // in-memory pass above; nothing on disk to protect.
-                    Ok(None) => {}
-                    Err(_) => protection.complete = false,
-                }
-            }
-            // Legacy JSON snapshots may still sit next to the database (the
-            // import runs once, but a corrupt file is never imported and keeps
-            // its references). An unreadable one must still block cleanup.
-            if let Ok(entries) = fs::read_dir(dir.as_ref()) {
-                for file in entries.flatten() {
-                    let path = file.path();
-                    if path.extension().and_then(|e| e.to_str()) != Some("json")
-                        || Self::is_meta_path(&path)
-                    {
-                        continue;
-                    }
-                    match fs::read(&path) {
-                        Ok(bytes) => match serde_json::from_slice::<Persisted>(&bytes) {
-                            Ok(snapshot) if snapshot.version <= SNAPSHOT_VERSION => {
-                                Self::protect_snapshot(&snapshot, &mut protection);
-                            }
-                            // A future schema or a broken body may carry
-                            // references this build cannot see. Refuse cleanup.
-                            _ => protection.complete = false,
-                        },
-                        Err(_) => protection.complete = false,
-                    }
-                }
-            }
-            return protection;
-        }
-        let entries = match fs::read_dir(dir.as_ref()) {
-            Ok(entries) => entries,
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return protection,
-            Err(_) => {
+        let keys: Vec<_> = self.index.read().await.keys().cloned().collect();
+        for key in keys {
+            let guard = self.existing(&key).await;
+            let Some(entry) = guard.as_ref() else {
                 protection.complete = false;
-                return protection;
-            }
-        };
-        for file in entries.flatten() {
-            let path = file.path();
-            if path.extension().and_then(|e| e.to_str()) != Some("json") {
-                continue;
-            }
-            if Self::is_meta_path(&path) {
-                continue;
-            }
-            let snapshot = match fs::read_to_string(&path)
-                .ok()
-                .and_then(|text| serde_json::from_str::<Persisted>(&text).ok())
-            {
-                Some(snapshot) if snapshot.version <= SNAPSHOT_VERSION => snapshot,
-                Some(_) => {
-                    // A future schema may carry references this build cannot
-                    // recognize. Refusing cleanup is safer than guessing.
-                    protection.complete = false;
-                    continue;
-                }
-                None => {
-                    protection.complete = false;
-                    continue;
-                }
+                break;
             };
-            Self::protect_snapshot(&snapshot, &mut protection);
+            for row in &entry.history.rows {
+                protection.protect_message(row.message.id.as_str().to_string());
+                for id in &row.artifacts {
+                    protection.protect_artifact(id.clone());
+                }
+            }
+            for archive in &entry.fold_archives {
+                protection.protect_artifact(archive.artifact_id.clone());
+            }
+            for reset in &entry.window_resets {
+                for id in &reset.artifacts {
+                    protection.protect_artifact(id.clone());
+                }
+            }
         }
         protection
     }
 
-    fn protect_snapshot(snapshot: &Persisted, protection: &mut ArtifactProtection) {
-        Self::protect_messages(&snapshot.messages, protection);
-        for archive in &snapshot.fold_archives {
-            protection.protect_artifact(archive.artifact_id.clone());
-        }
-        for reset in &snapshot.window_resets {
-            for artifact in &reset.artifacts {
-                protection.protect_artifact(artifact.clone());
-            }
-        }
+    pub async fn storage_json(&self) -> Value {
+        let loaded = self.inner.lock().await.len();
+        let indexed = self.index.read().await.len();
+        let dir = self.dir.as_deref().cloned().unwrap_or_default();
+        let bytes = self
+            .db
+            .as_ref()
+            .and_then(|_| fs::metadata(dir.join("sessions.redb")).ok())
+            .map_or(0, |m| m.len());
+        json!({"requested":"full", "effective":"full", "degraded":false, "dir":dir,
+            "sessions":indexed, "bytes":bytes, "loadedSessions":loaded, "indexedSessions":indexed,
+            "engine":{"name":if self.db.is_some() {"redb"} else {"memory"}, "source":"rust"}})
     }
 
     /// Explicit maintenance entry point. It derives protection from every
@@ -1261,7 +780,7 @@ impl Store {
     }
 
     // Only handle lookup is global. First load, projection and commit share the same session lock.
-    async fn lock_session(&self, key: &str) -> tokio::sync::OwnedMutexGuard<Option<Entry>> {
+    async fn lock_session(&self, key: &str) -> Result<OwnedMutexGuard<Option<Entry>>, String> {
         let slot = self
             .inner
             .lock()
@@ -1270,84 +789,65 @@ impl Store {
             .or_default()
             .clone();
         let mut guard = slot.lock_owned().await;
-        if guard.is_none() && self.index.read().await.contains_key(key) {
-            *guard = self.load_entry(key).await;
+        if guard.is_none()
+            && self.index.read().await.contains_key(key)
+            && let Some(db) = self.db.clone()
+        {
+            let store = self.clone();
+            let id = key.to_owned();
+            *guard = Some(
+                tokio::task::spawn_blocking(move || store.read_entry(db.as_ref(), &id))
+                    .await
+                    .map_err(|e| e.to_string())??,
+            );
         }
-        guard
+        Ok(guard)
     }
 
     async fn existing(&self, key: &str) -> tokio::sync::OwnedMutexGuard<Option<Entry>> {
         if !self.has(key).await {
             return Slot::default().lock_owned().await;
         }
-        self.lock_session(key).await
-    }
-
-    async fn load_entry(&self, key: &str) -> Option<Entry> {
-        let bytes = match self.db.as_ref() {
-            Some(db) => db.snapshot(key).await.ok().flatten()?,
-            None => fs::read(self.dir.as_ref()?.join(Self::snapshot_name(key))).ok()?,
-        };
-        let snapshot = serde_json::from_slice::<Persisted>(&bytes).ok()?;
-        if snapshot.version > SNAPSHOT_VERSION {
-            return None;
-        }
-        Some(self.entry_from_snapshot(snapshot))
-    }
-
-    /// Storage shape for `/__bili/status`: what is actually persisted.
-    pub async fn storage_json(&self) -> Value {
-        let loaded = self.inner.lock().await.len();
-        let indexed = self.index.read().await.len();
-        let (dir, sessions, bytes, engine) = if let Some(db) = self.db.as_ref() {
-            let totals = db.totals().await.unwrap_or_default();
-            (
-                self.dir
-                    .as_ref()
-                    .map(|dir| dir.to_string_lossy().to_string())
-                    .unwrap_or_default(),
-                totals.sessions as u64,
-                totals.snapshot_bytes.max(0) as u64,
-                "sqlite",
-            )
-        } else {
-            match self.dir.as_ref() {
-                Some(dir) => {
-                    let mut bytes = 0u64;
-                    let mut sessions = 0u64;
-                    if let Ok(entries) = fs::read_dir(dir.as_ref()) {
-                        for file in entries.flatten() {
-                            let path = file.path();
-                            if path.extension().and_then(|e| e.to_str()) != Some("json")
-                                || Self::is_meta_path(&path)
-                            {
-                                continue;
-                            }
-                            sessions += 1;
-                            bytes += fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
-                        }
-                    }
-                    (
-                        dir.to_string_lossy().to_string(),
-                        sessions,
-                        bytes,
-                        "json-snapshot",
-                    )
-                }
-                None => (String::new(), 0, 0, "memory"),
-            }
-        };
-        json!({
-            "requested": "full",
-            "effective": "full",
-            "degraded": false,
-            "dir": dir,
-            "sessions": sessions,
-            "bytes": bytes,
-            "loadedSessions": loaded,
-            "indexedSessions": indexed,
-            "engine": {"name": engine, "source": "rust"},
+        self.lock_session(key).await.unwrap_or_else(|err| {
+            eprintln!("session load failed for {key}: {err}");
+            Slot::default().try_lock_owned().unwrap()
         })
+    }
+
+    // Do not leave speculative state in the cache on error or cancellation.
+    async fn persist(&self, key: &str, slot: &mut Option<Entry>) -> Result<(), String> {
+        let mut entry = slot.take().unwrap();
+        let meta = Self::meta_from_entry(key, &entry);
+        if let Some(db) = &self.db {
+            let project =
+                entry.history.replace || entry.history.coverage_changed(entry.session.state());
+            let change = if project {
+                let id = key.to_owned();
+                let meta = meta.clone();
+                let (updated, change) = tokio::task::spawn_blocking(move || {
+                    let change = entry.change(&id, &meta);
+                    (entry, change)
+                })
+                .await
+                .map_err(|e| e.to_string())?;
+                entry = updated;
+                change?
+            } else {
+                entry.change(key, &meta)?
+            };
+            match db.commit(change).await? {
+                Commit::Applied => (),
+                Commit::Replay(_) => return Err("operation already committed".into()),
+            }
+            if project {
+                entry.compact(db.as_ref())?;
+            }
+        } else {
+            entry.version += 1;
+        }
+        self.index.write().await.insert(key.to_owned(), meta);
+        *slot = Some(entry);
+        Ok(())
     }
 
     /// A stable, cheap token estimate matching the Node kernel's default:
@@ -1371,14 +871,20 @@ impl Store {
         })
     }
 
-    async fn with_entry<T>(
+    async fn begin(
         &self,
         key: &str,
         context_limit: u32,
-        f: impl FnOnce(&mut Entry) -> T,
-    ) -> T {
-        let mut guard = self.lock_session(key).await;
+    ) -> Result<OwnedMutexGuard<Option<Entry>>, String> {
+        let mut guard = self.lock_session(key).await?;
+        self.initialize(&mut guard, context_limit);
+        Ok(guard)
+    }
+
+    fn initialize(&self, guard: &mut Option<Entry>, context_limit: u32) {
         let entry = guard.get_or_insert_with(|| Entry {
+            version: 0,
+            history: records::History::default(),
             session: self.new_session(context_limit),
             context_limit,
             tokens: 0,
@@ -1427,6 +933,7 @@ impl Store {
         if entry.context_limit != context_limit {
             // A resumed conversation can arrive with a different model window;
             // rebuild rather than run the old window's thresholds forever.
+            entry.history.reset = true;
             entry.session = self.new_session(context_limit);
             entry.context_limit = context_limit;
             entry.tokens = 0;
@@ -1458,9 +965,33 @@ impl Store {
             entry.speculation_in_flight = false;
             // Policy knobs are model-scoped, not window-scoped; keep them.
         }
-        let result = f(entry);
-        self.persist(key, entry).await;
+    }
+
+    async fn with_entry<T: Default>(
+        &self,
+        key: &str,
+        limit: u32,
+        f: impl FnOnce(&mut Entry) -> T,
+    ) -> T {
+        let mut guard = match self.begin(key, limit).await {
+            Ok(guard) => guard,
+            Err(e) => {
+                eprintln!("session load failed: {e}");
+                return T::default();
+            }
+        };
+        let result = f(guard.as_mut().unwrap());
+        if let Err(e) = self.persist(key, &mut guard).await {
+            eprintln!("session commit failed: {e}");
+            return T::default();
+        }
         result
+    }
+
+    async fn save_metrics(&self, key: &str, slot: &mut Option<Entry>) {
+        if let Err(e) = self.persist(key, slot).await {
+            eprintln!("session {key} commit failed: {e}");
+        }
     }
 
     /// Backwards-compatible entry point: callers that only know the whole
@@ -1470,6 +1001,7 @@ impl Store {
         dead_code,
         reason = "convenience entry point retained for direct prepare callers"
     )]
+    #[cfg(test)]
     pub async fn prepare(
         &self,
         key: &str,
@@ -1485,7 +1017,22 @@ impl Store {
     /// Project one request through the kernel with separated raw input and
     /// fixed request overhead. Hysteresis uses the effective projection
     /// estimate, not the raw request number.
+    #[cfg(test)]
     pub async fn prepare_with_budget(
+        &self,
+        key: &str,
+        limit: u32,
+        messages: &[Message],
+        raw: u32,
+        overhead: u32,
+        model: Option<String>,
+    ) -> Prepared {
+        self.try_prepare(key, limit, messages, raw, overhead, model)
+            .await
+            .unwrap()
+    }
+
+    pub async fn try_prepare(
         &self,
         key: &str,
         context_limit: u32,
@@ -1493,7 +1040,7 @@ impl Store {
         raw_input_estimate: u32,
         fixed_overhead_estimate: u32,
         model: Option<String>,
-    ) -> Prepared {
+    ) -> Result<Prepared, String> {
         self.prepare_inner(
             key,
             context_limit,
@@ -1529,6 +1076,7 @@ impl Store {
             true,
         )
         .await
+        .unwrap()
     }
 
     #[allow(
@@ -1544,210 +1092,234 @@ impl Store {
         fixed_overhead_estimate: u32,
         model: Option<String>,
         force_prune: bool,
+    ) -> Result<Prepared, String> {
+        let mut guard = self.begin(key, context_limit).await?;
+        let entry = guard.as_mut().unwrap();
+        entry.history.replace = true;
+        let prepared = self.project(
+            key,
+            entry,
+            messages,
+            raw_input_estimate,
+            fixed_overhead_estimate,
+            model,
+            force_prune,
+        );
+        self.persist(key, &mut guard).await?;
+        Ok(prepared)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn project(
+        &self,
+        key: &str,
+        entry: &mut Entry,
+        messages: &[Message],
+        raw_input_estimate: u32,
+        fixed_overhead_estimate: u32,
+        model: Option<String>,
+        force_prune: bool,
     ) -> Prepared {
-        self.with_entry(key, context_limit, |entry| {
-            let now = now_ms();
+        let context_limit = entry.context_limit;
+        let now = now_ms();
 
-            // The host may resend the original, unpruned conversation. Re-apply
-            // already stored stubs first; this is request assembly, not a new prune.
-            // A raw estimate alone must never make a previously-pruned conversation
-            // look unpruned again.
-            let mut view = messages.to_vec();
-            let reapplied = self
-                .artifacts
-                .as_ref()
-                .map(|artifacts| apply_existing_stubs(&mut view, artifacts, &self.prune_policy))
-                .unwrap_or(0);
-            let assembled_projection = estimate_messages_tokens(&view);
-            let effective_current = assembled_projection.saturating_add(fixed_overhead_estimate);
-            let decision = if force_prune && self.artifacts.is_some() {
-                crate::prune::TriggerDecision {
-                    triggered: true,
-                    reason: "manual_test",
-                    high_watermark: 0,
-                    growth_tokens: 0,
-                    cooldown_hit: false,
-                    growth_bypass: false,
-                    cooldown_blocked: false,
+        // The host may resend the original, unpruned conversation. Re-apply
+        // already stored stubs first; this is request assembly, not a new prune.
+        // A raw estimate alone must never make a previously-pruned conversation
+        // look unpruned again.
+        let mut view = messages.to_vec();
+        let reapplied = self
+            .artifacts
+            .as_ref()
+            .map(|artifacts| apply_existing_stubs(&mut view, artifacts, &self.prune_policy))
+            .unwrap_or(0);
+        let assembled_projection = estimate_messages_tokens(&view);
+        let effective_current = assembled_projection.saturating_add(fixed_overhead_estimate);
+        let decision = if force_prune && self.artifacts.is_some() {
+            crate::prune::TriggerDecision {
+                triggered: true,
+                reason: "manual_test",
+                high_watermark: 0,
+                growth_tokens: 0,
+                cooldown_hit: false,
+                growth_bypass: false,
+                cooldown_blocked: false,
+            }
+        } else if self.artifacts.is_some() {
+            should_trigger_decision(
+                effective_current,
+                context_limit,
+                entry.requests.saturating_add(1),
+                entry.last_prune_requests,
+                entry.last_prune_tokens,
+                &self.prune_policy,
+            )
+        } else {
+            crate::prune::TriggerDecision {
+                triggered: false,
+                reason: "no_artifact_store",
+                high_watermark: 0,
+                growth_tokens: 0,
+                cooldown_hit: false,
+                growth_bypass: false,
+                cooldown_blocked: false,
+            }
+        };
+
+        let mut report = PruneReport::default();
+        if decision.triggered {
+            let protect_ids = entry
+                .session
+                .state()
+                .blocks
+                .iter()
+                .filter(|b| b.active || b.restored_inline)
+                .flat_map(|b| b.effective.iter().map(|id| id.base().to_owned()))
+                .collect();
+            report = prune_tool_results(
+                &mut view,
+                effective_current,
+                context_limit,
+                &protect_ids,
+                entry.session.config().preserve_recent_messages,
+                entry.session.config().preserve_recent_tokens,
+                self.artifacts.as_ref(),
+                &self.prune_policy,
+                key,
+            );
+        }
+        if !report.triggered && decision.triggered {
+            report.reason = decision.reason.to_string();
+        }
+        let raw_messages = messages.to_vec();
+        let pruned_ids = report.pruned_ids.clone();
+        let report_for_return = report.clone();
+        let projection_after = estimate_messages_tokens(&view);
+        let effective_after = projection_after.saturating_add(fixed_overhead_estimate);
+        let prune_succeeded = report.pruned_items > 0;
+
+        if entry.nudge_pending && !entry.nudge_ignored_counted {
+            entry.metrics.nudge_ignored += 1;
+            entry.nudge_ignored_counted = true;
+        }
+        let turn = entry.session.process_turn(TurnInput {
+            messages: &view,
+            token_count: projection_after,
+            render: RenderStrategy::TextOnly,
+            now,
+        });
+        // Resolve stable refs only after process_turn has allocated them;
+        // the artifact metadata then gains source_ref without changing its
+        // content-addressed artifact id or the original body.
+        for id in &pruned_ids {
+            if let Some(reference) = entry
+                .session
+                .state()
+                .refs
+                .ref_of(&billion_context::MessageId::new(id))
+            {
+                if let Some(store) = self.artifacts.as_ref() {
+                    let _ = store.set_source_ref_for_message(id, &reference.to_string());
                 }
-            } else if self.artifacts.is_some() {
-                should_trigger_decision(
-                    effective_current,
-                    context_limit,
-                    entry.requests.saturating_add(1),
-                    entry.last_prune_requests,
-                    entry.last_prune_tokens,
-                    &self.prune_policy,
+            }
+        }
+        entry.tokens = effective_after;
+        entry.last_seen = now;
+        entry.last_messages = raw_messages;
+        entry.requests += 1;
+        entry.model = model.clone().or_else(|| entry.model.clone());
+        entry.ranges = turn.ranges.clone();
+        entry.raw_input_estimate = Some(raw_input_estimate);
+        entry.fixed_overhead_estimate = Some(fixed_overhead_estimate);
+        entry.effective_projection_estimate = Some(effective_after);
+        entry.last_projection_estimate = Some(projection_after);
+        entry.last_raw_input_estimate = Some(raw_input_estimate);
+        entry.prune_trigger_reason = Some(decision.reason.to_string());
+        entry.metrics.raw_input_estimate = raw_input_estimate as u64;
+        entry.metrics.effective_projection_estimate = effective_after as u64;
+        entry.metrics.fixed_overhead_estimate = fixed_overhead_estimate as u64;
+        entry.metrics.prune_trigger_reason = decision.reason.to_string();
+        entry.metrics.stub_reapply_items = reapplied;
+        if decision.cooldown_hit {
+            entry.metrics.cooldown_hits += 1;
+        }
+        if decision.cooldown_blocked {
+            entry.metrics.cooldown_blocked += 1;
+        }
+        if decision.growth_bypass {
+            entry.metrics.growth_bypass_triggered += 1;
+        }
+        if !prune_succeeded {
+            entry.metrics.prune_skipped += 1;
+        }
+        if decision.triggered {
+            entry.metrics.prune_attempts += 1;
+            entry.metrics.prune_candidates += report.candidates;
+            if prune_succeeded {
+                entry.metrics.prune_runs += 1;
+                entry.metrics.prune_items += report.pruned_items;
+                entry.metrics.prune_saved_tokens_est += report.saved_tokens_est;
+                entry.metrics.prune_saved_bytes += report.saved_bytes;
+                entry.metrics.artifact_writes += report.artifact_writes;
+                entry.metrics.artifact_bytes_written += report.artifact_bytes;
+                entry.last_prune_requests = Some(entry.requests);
+                entry.last_prune_tokens = Some(effective_after);
+                entry.metrics.last_change_ref = report
+                    .first_changed_message_id
+                    .as_deref()
+                    .and_then(|id| {
+                        entry
+                            .session
+                            .state()
+                            .refs
+                            .ref_of(&billion_context::MessageId::new(id))
+                    })
+                    .map(|reference| reference.index());
+            }
+        }
+        // P0.3: the rule sheet is the bulk of a nudge (KEEP VERBATIM, the
+        // objective rules, priorities — usually 2-3K tokens) and it never
+        // changes between nudges. Deliver it in full on the first injection
+        // of a session, then point back to it instead of re-sending it on
+        // every turn the kernel wants to nudge.
+        let armed_nudge = turn
+            .nudge
+            .as_ref()
+            .filter(|nudge| nudge.should_inject)
+            .map(|nudge| {
+                billion_context::render_nudge_text(
+                    nudge,
+                    entry.session.state(),
+                    &nudge_prompts(entry.metrics.nudge_injected),
+                    protocol_named(&entry.protocol),
                 )
-            } else {
-                crate::prune::TriggerDecision {
-                    triggered: false,
-                    reason: "no_artifact_store",
-                    high_watermark: 0,
-                    growth_tokens: 0,
-                    cooldown_hit: false,
-                    growth_bypass: false,
-                    cooldown_blocked: false,
-                }
-            };
-
-            let mut report = PruneReport::default();
-            if decision.triggered {
-                let protect_ids = entry
-                    .session
-                    .state()
-                    .blocks
-                    .iter()
-                    .filter(|b| b.active || b.restored_inline)
-                    .flat_map(|b| b.effective.iter().map(|id| id.base().to_owned()))
-                    .collect();
-                report = prune_tool_results(
-                    &mut view,
-                    effective_current,
-                    context_limit,
-                    &protect_ids,
-                    entry.session.config().preserve_recent_messages,
-                    entry.session.config().preserve_recent_tokens,
-                    self.artifacts.as_ref(),
-                    &self.prune_policy,
-                    key,
-                );
-            }
-            if !report.triggered && decision.triggered {
-                report.reason = decision.reason.to_string();
-            }
-            let raw_messages = messages.to_vec();
-            let pruned_ids = report.pruned_ids.clone();
-            let report_for_return = report.clone();
-            let projection_after = estimate_messages_tokens(&view);
-            let effective_after = projection_after.saturating_add(fixed_overhead_estimate);
-            let prune_succeeded = report.pruned_items > 0;
-
-            if entry.nudge_pending && !entry.nudge_ignored_counted {
-                entry.metrics.nudge_ignored += 1;
-                entry.nudge_ignored_counted = true;
-            }
-            let turn = entry.session.process_turn(TurnInput {
-                messages: &view,
-                token_count: projection_after,
-                render: RenderStrategy::TextOnly,
-                now,
+                .text
             });
-            // Resolve stable refs only after process_turn has allocated them;
-            // the artifact metadata then gains source_ref without changing its
-            // content-addressed artifact id or the original body.
-            for id in &pruned_ids {
-                if let Some(reference) = entry
-                    .session
-                    .state()
-                    .refs
-                    .ref_of(&billion_context::MessageId::new(id))
-                {
-                    if let Some(store) = self.artifacts.as_ref() {
-                        let _ = store.set_source_ref_for_message(id, &reference.to_string());
-                    }
-                }
-            }
-            entry.tokens = effective_after;
-            entry.last_seen = now;
-            entry.last_messages = raw_messages;
-            entry.requests += 1;
-            entry.model = model.clone().or_else(|| entry.model.clone());
-            entry.ranges = turn.ranges.clone();
-            entry.raw_input_estimate = Some(raw_input_estimate);
-            entry.fixed_overhead_estimate = Some(fixed_overhead_estimate);
-            entry.effective_projection_estimate = Some(effective_after);
-            entry.last_projection_estimate = Some(projection_after);
-            entry.last_raw_input_estimate = Some(raw_input_estimate);
-            entry.prune_trigger_reason = Some(decision.reason.to_string());
-            entry.metrics.raw_input_estimate = raw_input_estimate as u64;
-            entry.metrics.effective_projection_estimate = effective_after as u64;
-            entry.metrics.fixed_overhead_estimate = fixed_overhead_estimate as u64;
-            entry.metrics.prune_trigger_reason = decision.reason.to_string();
-            entry.metrics.stub_reapply_items = reapplied;
-            if decision.cooldown_hit {
-                entry.metrics.cooldown_hits += 1;
-            }
-            if decision.cooldown_blocked {
-                entry.metrics.cooldown_blocked += 1;
-            }
-            if decision.growth_bypass {
-                entry.metrics.growth_bypass_triggered += 1;
-            }
-            if !prune_succeeded {
-                entry.metrics.prune_skipped += 1;
-            }
-            if decision.triggered {
-                entry.metrics.prune_attempts += 1;
-                entry.metrics.prune_candidates += report.candidates;
-                if prune_succeeded {
-                    entry.metrics.prune_runs += 1;
-                    entry.metrics.prune_items += report.pruned_items;
-                    entry.metrics.prune_saved_tokens_est += report.saved_tokens_est;
-                    entry.metrics.prune_saved_bytes += report.saved_bytes;
-                    entry.metrics.artifact_writes += report.artifact_writes;
-                    entry.metrics.artifact_bytes_written += report.artifact_bytes;
-                    entry.last_prune_requests = Some(entry.requests);
-                    entry.last_prune_tokens = Some(effective_after);
-                    entry.metrics.last_change_ref = report
-                        .first_changed_message_id
-                        .as_deref()
-                        .and_then(|id| {
-                            entry
-                                .session
-                                .state()
-                                .refs
-                                .ref_of(&billion_context::MessageId::new(id))
-                        })
-                        .map(|reference| reference.index());
-                }
-            }
-            // P0.3: the rule sheet is the bulk of a nudge (KEEP VERBATIM, the
-            // objective rules, priorities — usually 2-3K tokens) and it never
-            // changes between nudges. Deliver it in full on the first injection
-            // of a session, then point back to it instead of re-sending it on
-            // every turn the kernel wants to nudge.
-            let armed_nudge =
-                turn.nudge
-                    .as_ref()
-                    .filter(|nudge| nudge.should_inject)
-                    .map(|nudge| {
-                        billion_context::render_nudge_text(
-                            nudge,
-                            entry.session.state(),
-                            &nudge_prompts(entry.metrics.nudge_injected),
-                            protocol_named(&entry.protocol),
-                        )
-                        .text
-                    });
-            let nudge =
-                armed_nudge.filter(|text| entry.last_nudge.as_deref() != Some(text.as_str()));
-            if let Some(text) = nudge.clone() {
-                entry.last_nudge = Some(text.clone());
-                entry.metrics.nudge_injected += 1;
-                entry.nudge_pending = true;
-                entry.nudge_ignored_counted = false;
-            }
-            Prepared {
-                messages: turn.messages,
-                ranges: turn.ranges,
-                nudge,
-                terminal: turn.terminal.is_some(),
-                warnings: turn.warnings,
-                pruned_ids,
-                prune: Some(report_for_return),
-                decision_tokens: projection_after,
-                raw_input_estimate,
-                assembled_projection_estimate: assembled_projection,
-                effective_projection_estimate: effective_after,
-                fixed_overhead_estimate,
-                prune_decision: decision,
-                prune_triggered: prune_succeeded,
-                prune_skipped: !prune_succeeded,
-                stub_reapply_items: reapplied,
-            }
-        })
-        .await
+        let nudge = armed_nudge.filter(|text| entry.last_nudge.as_deref() != Some(text.as_str()));
+        if let Some(text) = nudge.clone() {
+            entry.last_nudge = Some(text.clone());
+            entry.metrics.nudge_injected += 1;
+            entry.nudge_pending = true;
+            entry.nudge_ignored_counted = false;
+        }
+        Prepared {
+            messages: turn.messages,
+            ranges: turn.ranges,
+            nudge,
+            terminal: turn.terminal.is_some(),
+            warnings: turn.warnings,
+            pruned_ids,
+            prune: Some(report_for_return),
+            decision_tokens: projection_after,
+            raw_input_estimate,
+            assembled_projection_estimate: assembled_projection,
+            effective_projection_estimate: effective_after,
+            fixed_overhead_estimate,
+            prune_decision: decision,
+            prune_triggered: prune_succeeded,
+            prune_skipped: !prune_succeeded,
+            stub_reapply_items: reapplied,
+        }
     }
 
     /// Forget the pending nudge once the model acted on it (or the fold landed),
@@ -1759,7 +1331,7 @@ impl Store {
             entry.last_nudge = None;
             entry.nudge_pending = false;
             entry.nudge_ignored_counted = false;
-            self.persist(key, entry).await;
+            self.save_metrics(key, &mut guard).await;
         }
     }
 
@@ -1832,11 +1404,12 @@ impl Store {
         entry.fallback_last_requests = Some(entry.requests);
         entry.metrics.fallback_attempts += 1;
         entry.metrics.fallback_last_reason = reason.to_string();
-        self.persist(key, entry).await;
+        let requests = entry.requests;
+        self.persist(key, &mut guard).await.ok()?;
         Some(FallbackPlan {
             reason,
             ranges,
-            requests: entry.requests,
+            requests,
         })
     }
 
@@ -1852,8 +1425,7 @@ impl Store {
         };
         let mut inputs = Vec::new();
         for range in &plan.ranges {
-            let Some(text) = message_slice_text(&entry.last_messages, &range.start, &range.end)
-            else {
+            let Some(text) = message_slice_text(entry, &range.start, &range.end) else {
                 continue;
             };
             inputs.push(crate::summarizer::RangeInput {
@@ -1983,7 +1555,7 @@ impl Store {
         entry.fallback_in_flight = false;
         entry.metrics.fallback_failures += 1;
         entry.metrics.fallback_last_reason = format!("{reason}:failed");
-        self.persist(key, entry).await;
+        self.save_metrics(key, &mut guard).await;
     }
 
     // ---- Phase 3.1: speculative folds of already-consumed blocks ----------
@@ -2031,7 +1603,7 @@ impl Store {
         entry.speculation = Some(plan.clone());
         entry.speculation_last_requests = Some(entry.requests);
         entry.metrics.speculation_started += 1;
-        self.persist(key, entry).await;
+        self.persist(key, &mut guard).await.ok()?;
         Some(plan)
     }
 
@@ -2049,7 +1621,7 @@ impl Store {
         entry.speculation_in_flight = false;
         entry.speculation = None;
         entry.metrics.speculation_discarded += 1;
-        self.persist(key, entry).await;
+        self.save_metrics(key, &mut guard).await;
     }
 
     /// Task 2: reserve one automatic summary dispatch before the chain is
@@ -2096,15 +1668,14 @@ impl Store {
         if let Some(reason) = refusal {
             entry.summary_budget.refused += 1;
             entry.summary_budget.last_refusal = Some(reason.clone());
-            self.persist(key, entry).await;
+            self.persist(key, &mut guard).await?;
             return Err(reason);
         }
         entry.summary_budget.calls += 1;
         if speculative {
             entry.summary_budget.speculation_calls += 1;
         }
-        self.persist(key, entry).await;
-        Ok(())
+        self.persist(key, &mut guard).await
     }
 
     /// Task 2: charge the tokens/calls one chain batch actually used. The
@@ -2129,7 +1700,7 @@ impl Store {
         entry.summary_budget.input_tokens += batch.input_tokens;
         entry.summary_budget.output_tokens += batch.output_tokens;
         entry.summary_budget.estimated_calls += batch.estimated_calls;
-        self.persist(key, entry).await;
+        self.save_metrics(key, &mut guard).await;
     }
 
     /// Adopt the candidate: re-derive the block signatures under the lock and
@@ -2283,259 +1854,288 @@ impl Store {
     ) -> (String, Option<&'static str>, Option<u32>) {
         let now = now_ms();
         let artifacts = self.artifacts.clone();
-        self.with_entry(key, context_limit, |entry| match name {
-            "acp_compress" | "compress" => match tool::parse_compress(&normalize_compress_args(args)) {
-                Ok(ranges) => {
-                    let call_id = args
-                        .get("tool_call_id")
-                        .and_then(Value::as_str)
-                        .map(str::to_string);
-                    // P3 §2.2: the same tool_call_id arriving twice is a replay
-                    // of an exchange that already landed, not a second fold.
-                    if let Some(call_id) = &call_id
-                        && let Some(receipt) =
-                            entry.fold_receipts.iter().find(|receipt| &receipt.call_id == call_id)
-                    {
-                        entry.metrics.idempotent_replays += 1;
-                        return (
-                            format!(
-                                "{}\n[idempotent replay: call {call_id} already folded {} block(s) at request {}; nothing was folded again]",
-                                receipt.text,
-                                receipt.blocks.len(),
-                                receipt.requests
-                            ),
-                            Some("success"),
-                            Some(receipt.blocks.len() as u32),
-                        );
-                    }
-                    // A speculative candidate holds a snapshot of the blocks it
-                    // plans to fold; a foreground fold now would invalidate it.
-                    if entry.speculation_in_flight {
-                        entry.metrics.fold_busy_refused += 1;
-                        return (
+        let mut guard = match self.lock_session(key).await {
+            Ok(guard) => guard,
+            Err(e) => return (e, Some("storage_error"), None),
+        };
+        let write = matches!(
+            name,
+            "acp_compress"
+                | "compress"
+                | "acp_decompress"
+                | "decompress"
+                | "acp_reset_window"
+                | "reset_window"
+        );
+        if guard.is_none()
+            || (write
+                && guard
+                    .as_ref()
+                    .is_some_and(|e| e.context_limit != context_limit))
+        {
+            self.initialize(&mut guard, context_limit);
+        }
+        let entry = guard.as_mut().unwrap();
+        let result = (|| match name {
+            "acp_compress" | "compress" => {
+                match tool::parse_compress(&normalize_compress_args(args)) {
+                    Ok(ranges) => {
+                        let call_id = args
+                            .get("tool_call_id")
+                            .and_then(Value::as_str)
+                            .map(str::to_string);
+                        // P3 §2.2: the same tool_call_id arriving twice is a replay
+                        // of an exchange that already landed, not a second fold.
+                        if let Some(call_id) = &call_id
+                            && let Some(receipt) = entry
+                                .fold_receipts
+                                .iter()
+                                .find(|receipt| &receipt.call_id == call_id)
+                        {
+                            entry.metrics.idempotent_replays += 1;
+                            return (
+                                format!(
+                                    "{}\n[idempotent replay: call {call_id} already folded {} block(s) at request {}; nothing was folded again]",
+                                    receipt.text,
+                                    receipt.blocks.len(),
+                                    receipt.requests
+                                ),
+                                Some("success"),
+                                Some(receipt.blocks.len() as u32),
+                            );
+                        }
+                        // A speculative candidate holds a snapshot of the blocks it
+                        // plans to fold; a foreground fold now would invalidate it.
+                        if entry.speculation_in_flight {
+                            entry.metrics.fold_busy_refused += 1;
+                            return (
                             "[compress busy: a speculative fold is in flight; retry on the next turn.]".to_string(),
                             Some("busy"),
                             Some(0),
                         );
-                    }
-                    // An open journal means a fold started and never closed
-                    // (crash between apply and snapshot). Never fold on top of
-                    // residue: refuse, and close the stale entry so the retry
-                    // can run on a clean journal.
-                    if entry.fold_in_flight
-                        || entry.fold_journal.iter().any(|journal| journal.phase != "end")
-                    {
-                        entry.metrics.fold_busy_refused += 1;
-                        for journal in entry
-                            .fold_journal
-                            .iter_mut()
-                            .filter(|journal| journal.phase != "end")
-                        {
-                            journal.phase = "end".to_string();
-                            journal.note = "closed on busy refusal".to_string();
                         }
-                        entry.fold_in_flight = false;
-                        return (
+                        // An open journal means a fold started and never closed
+                        // (crash between apply and snapshot). Never fold on top of
+                        // residue: refuse, and close the stale entry so the retry
+                        // can run on a clean journal.
+                        if entry.fold_in_flight
+                            || entry
+                                .fold_journal
+                                .iter()
+                                .any(|journal| journal.phase != "end")
+                        {
+                            entry.metrics.fold_busy_refused += 1;
+                            for journal in entry
+                                .fold_journal
+                                .iter_mut()
+                                .filter(|journal| journal.phase != "end")
+                            {
+                                journal.phase = "end".to_string();
+                                journal.note = "closed on busy refusal".to_string();
+                            }
+                            entry.fold_in_flight = false;
+                            return (
                             "[compress busy: a previous fold did not close its journal (the host stopped between apply and snapshot). Nothing was folded on this call; retry on the next turn.]".to_string(),
                             Some("busy"),
                             Some(0),
                         );
-                    }
-                    // `summaryMaxChars` (Node parity) raises the summary ceiling
-                    // for THIS call only, so an over-long summary can still land
-                    // instead of the whole batch being rejected (#7762).
-                    let per_call_max = summary_max_chars(args);
-                    let min = entry.min_compress_range.unwrap_or_else(|| entry.session.config().compress.min_compress_range);
-                    if let Some(chars) = message_range_chars(&entry.last_messages, &ranges)
-                        && chars > 0
-                        && chars < min
-                    {
-                        return (
-                            format!(
-                                "[Compression FAILED: Total compressible content too small ({chars} chars across {} range(s), min {min}). Combine more messages into your range(s) to meet the threshold.]",
-                                ranges.len()
-                            ),
-                            Some("refused"),
-                            Some(0),
-                        );
-                    }
-                    // P0.2: a summary that is a placeholder, a refusal or an
-                    // echo of the instructions would replace the range with
-                    // nothing, and the range is already gone from the view.
-                    // Refuse before anything folds so the model can rewrite it.
-                    if let Some((label, defect)) = first_summary_defect(&ranges) {
-                        entry.metrics.summary_quality_refused += 1;
-                        return (
-                            format!(
-                                "[Compression FAILED: the summary for {label} {defect}. Nothing was folded. Rewrite it as dense bullets: what happened in the range, the decisions and their rationale, exact paths/errors, and an `Open objectives:` line for user requests that are still open.]"
-                            ),
-                            Some("refused"),
-                            Some(0),
-                        );
-                    }
-                    // P0.1: the host still holds the raw user turns of the
-                    // span, so the ones the summary did not cite are carried
-                    // into the folded record verbatim instead of being lost.
-                    let mut ranges = ranges;
-                    let max_summary = per_call_max
-                        .or(entry.max_summary_length)
-                        .unwrap_or_else(|| entry.session.config().compress.max_summary_length);
-                    let mut carried_turns = 0u64;
-                    let mut carried_chars = 0usize;
-                    for range in ranges.iter_mut() {
-                        let (Boundary::Message(start), Boundary::Message(end)) =
-                            (&range.start, &range.end)
-                        else {
-                            continue;
-                        };
-                        let anchors = summary_carry::user_anchors(
-                            &entry.last_messages,
-                            (start.index(), end.index()),
-                            |id| entry.session.state().refs.ref_of(id).map(|r| r.to_string()),
-                        );
-                        let Some(section) = summary_carry::render_carried(
-                            &anchors,
-                            &range.summary,
-                            summary_carry::CarryLimits::default(),
-                        ) else {
-                            continue;
-                        };
-                        let Some(augmented) =
-                            summary_carry::augment(&range.summary, Some(&section), max_summary)
-                        else {
-                            continue;
-                        };
-                        carried_turns += section.matches("- m").count() as u64;
-                        carried_chars += section.chars().count();
-                        range.summary = augmented;
-                    }
-                    entry.metrics.intent_anchors_carried += carried_turns;
-                    // P3 §2.2 transaction markers: `start` before the kernel
-                    // fold, `applied` right after it, `end` once the host-side
-                    // bookkeeping (metrics, archives, receipts) is complete.
-                    let spans: Vec<String> = ranges
-                        .iter()
-                        .map(|range| format!("{}–{}", range.start, range.end))
-                        .collect();
-                    entry.fold_journal.push(FoldJournal {
-                        call_id: call_id.clone(),
-                        spans,
-                        blocks: Vec::new(),
-                        phase: "start".to_string(),
-                        at_requests: entry.requests,
-                        at: now,
-                        note: String::new(),
-                    });
-                    if entry.fold_journal.len() > 32 {
-                        let excess = entry.fold_journal.len() - 32;
-                        entry.fold_journal.drain(0..excess);
-                    }
-                    entry.fold_in_flight = true;
-                    let applied =
-                        entry
-                            .session
-                            .apply_compression_with_summary_limit(
-                                CompressRequest {
-                                    ranges,
-                                    now,
-                                    call_id: call_id.clone(),
-                                },
-                                max_summary,
-                            );
-                    if let Some(journal) = entry.fold_journal.last_mut() {
-                        journal.phase = "applied".to_string();
-                        journal.blocks = applied.blocks.iter().map(ToString::to_string).collect();
-                        journal.at = now;
-                    }
-                    let at_requests = entry.requests;
-                    for block_id in &applied.blocks {
-                        if let Some(block) = entry.session.block(*block_id) {
-                            let change_ref = block.span.and_then(|(start, _)| match start {
-                                Boundary::Message(reference) => Some(reference.index()),
-                                Boundary::Block(_) => None,
-                            });
-                            entry.fold_events.push(FoldEvent {
-                                at_requests,
-                                s: block.compressed_tokens as u64,
-                                sigma: estimate_summary_tokens(&block.summary),
-                                block: block.id.to_string(),
-                                change_ref,
-                                reason: None,
-                            });
                         }
-                    }
-                    if entry.fold_events.len() > 512 {
-                        let excess = entry.fold_events.len() - 512;
-                        entry.fold_events.drain(0..excess);
-                    }
-                    // P2: keep the raw span addressable before the projection
-                    // forgets it; the model-visible record stays the summary.
-                    archive_fold_spans(artifacts.as_ref(), entry, key, &applied.blocks);
-                    let mut text = tool::render_compress(&applied.blocks, &applied.errors);
-                    // The refusal has to name the repair it accepts, or the model
-                    // rewrites the summary blind. `summaryMaxChars` is the only
-                    // way to keep a summary that the session default is too small
-                    // for; the alternative is a shorter summary over more ranges.
-                    if applied
-                        .errors
-                        .iter()
-                        .any(|error| error.kind == RangeErrorKind::SummaryTooLong)
-                    {
-                        text.push_str(&format!(
+                        // `summaryMaxChars` (Node parity) raises the summary ceiling
+                        // for THIS call only, so an over-long summary can still land
+                        // instead of the whole batch being rejected (#7762).
+                        let per_call_max = summary_max_chars(args);
+                        let min = entry
+                            .min_compress_range
+                            .unwrap_or_else(|| entry.session.config().compress.min_compress_range);
+                        if let Some(chars) = message_range_chars(entry, &ranges)
+                            && chars > 0
+                            && chars < min
+                        {
+                            return (
+                                format!(
+                                    "[Compression FAILED: Total compressible content too small ({chars} chars across {} range(s), min {min}). Combine more messages into your range(s) to meet the threshold.]",
+                                    ranges.len()
+                                ),
+                                Some("refused"),
+                                Some(0),
+                            );
+                        }
+                        // P0.2: a summary that is a placeholder, a refusal or an
+                        // echo of the instructions would replace the range with
+                        // nothing, and the range is already gone from the view.
+                        // Refuse before anything folds so the model can rewrite it.
+                        if let Some((label, defect)) = first_summary_defect(&ranges) {
+                            entry.metrics.summary_quality_refused += 1;
+                            return (
+                                format!(
+                                    "[Compression FAILED: the summary for {label} {defect}. Nothing was folded. Rewrite it as dense bullets: what happened in the range, the decisions and their rationale, exact paths/errors, and an `Open objectives:` line for user requests that are still open.]"
+                                ),
+                                Some("refused"),
+                                Some(0),
+                            );
+                        }
+                        // P0.1: the host still holds the raw user turns of the
+                        // span, so the ones the summary did not cite are carried
+                        // into the folded record verbatim instead of being lost.
+                        let mut ranges = ranges;
+                        let max_summary = per_call_max
+                            .or(entry.max_summary_length)
+                            .unwrap_or_else(|| entry.session.config().compress.max_summary_length);
+                        let mut carried_turns = 0u64;
+                        let mut carried_chars = 0usize;
+                        for range in ranges.iter_mut() {
+                            let (Boundary::Message(start), Boundary::Message(end)) =
+                                (&range.start, &range.end)
+                            else {
+                                continue;
+                            };
+                            let anchors = summary_carry::user_anchors(
+                                &entry.last_messages,
+                                (start.index(), end.index()),
+                                |id| entry.session.state().refs.ref_of(id).map(|r| r.to_string()),
+                            );
+                            let Some(section) = summary_carry::render_carried(
+                                &anchors,
+                                &range.summary,
+                                summary_carry::CarryLimits::default(),
+                            ) else {
+                                continue;
+                            };
+                            let Some(augmented) =
+                                summary_carry::augment(&range.summary, Some(&section), max_summary)
+                            else {
+                                continue;
+                            };
+                            carried_turns += section.matches("- m").count() as u64;
+                            carried_chars += section.chars().count();
+                            range.summary = augmented;
+                        }
+                        entry.metrics.intent_anchors_carried += carried_turns;
+                        // P3 §2.2 transaction markers: `start` before the kernel
+                        // fold, `applied` right after it, `end` once the host-side
+                        // bookkeeping (metrics, archives, receipts) is complete.
+                        let spans: Vec<String> = ranges
+                            .iter()
+                            .map(|range| format!("{}–{}", range.start, range.end))
+                            .collect();
+                        entry.fold_journal.push(FoldJournal {
+                            call_id: call_id.clone(),
+                            spans,
+                            blocks: Vec::new(),
+                            phase: "start".to_string(),
+                            at_requests: entry.requests,
+                            at: now,
+                            note: String::new(),
+                        });
+                        if entry.fold_journal.len() > 32 {
+                            let excess = entry.fold_journal.len() - 32;
+                            entry.fold_journal.drain(0..excess);
+                        }
+                        entry.fold_in_flight = true;
+                        let applied = entry.session.apply_compression_with_summary_limit(
+                            CompressRequest {
+                                ranges,
+                                now,
+                                call_id: call_id.clone(),
+                            },
+                            max_summary,
+                        );
+                        if let Some(journal) = entry.fold_journal.last_mut() {
+                            journal.phase = "applied".to_string();
+                            journal.blocks =
+                                applied.blocks.iter().map(ToString::to_string).collect();
+                            journal.at = now;
+                        }
+                        let at_requests = entry.requests;
+                        for block_id in &applied.blocks {
+                            if let Some(block) = entry.session.block(*block_id) {
+                                let change_ref = block.span.and_then(|(start, _)| match start {
+                                    Boundary::Message(reference) => Some(reference.index()),
+                                    Boundary::Block(_) => None,
+                                });
+                                entry.fold_events.push(FoldEvent {
+                                    at_requests,
+                                    s: block.compressed_tokens as u64,
+                                    sigma: estimate_summary_tokens(&block.summary),
+                                    block: block.id.to_string(),
+                                    change_ref,
+                                    reason: None,
+                                });
+                            }
+                        }
+                        if entry.fold_events.len() > 512 {
+                            let excess = entry.fold_events.len() - 512;
+                            entry.fold_events.drain(0..excess);
+                        }
+                        // P2: keep the raw span addressable before the projection
+                        // forgets it; the model-visible record stays the summary.
+                        archive_fold_spans(artifacts.as_ref(), entry, key, &applied.blocks);
+                        let mut text = tool::render_compress(&applied.blocks, &applied.errors);
+                        // The refusal has to name the repair it accepts, or the model
+                        // rewrites the summary blind. `summaryMaxChars` is the only
+                        // way to keep a summary that the session default is too small
+                        // for; the alternative is a shorter summary over more ranges.
+                        if applied
+                            .errors
+                            .iter()
+                            .any(|error| error.kind == RangeErrorKind::SummaryTooLong)
+                        {
+                            text.push_str(&format!(
                             "\n[hint: this summary is longer than the {} char ceiling. Pass `summaryMaxChars` on the next compress call to allow up to {} chars for that call only, or split the range into smaller ones.]",
                             max_summary,
                             SUMMARY_MAX_CHARS_CEIL
                         ));
-                    }
-                    if carried_turns > 0 {
-                        text.push_str(&format!(
+                        }
+                        if carried_turns > 0 {
+                            text.push_str(&format!(
                             "\n[host-carried user intent: {carried_turns} user turn(s) inside the folded span, {carried_chars} chars appended because the summary did not cite them]"
                         ));
-                    }
-                    let outcome = if applied.errors.is_empty() {
-                        "applied"
-                    } else if applied.blocks.is_empty() {
-                        "refused"
-                    } else {
-                        "partial"
-                    };
-                    entry.metrics.fold_applied += applied.blocks.len() as u64;
-                    if applied.blocks.is_empty() {
-                        entry.metrics.fold_refused += 1;
-                    } else if !applied.errors.is_empty() {
-                        entry.metrics.fold_partial += 1;
-                    }
-                    entry.last_nudge = None;
-                    entry.nudge_pending = false;
-                    entry.nudge_ignored_counted = false;
-                    // Close the journal, then remember the exchange so a replay
-                    // of this call returns exactly this text and block count.
-                    if let Some(journal) = entry.fold_journal.last_mut() {
-                        journal.phase = "end".to_string();
-                    }
-                    if let Some(call_id) = &call_id
-                        && !applied.blocks.is_empty()
-                    {
-                        entry.fold_receipts.push(FoldReceipt {
-                            call_id: call_id.clone(),
-                            text: text.clone(),
-                            blocks: applied.blocks.iter().map(ToString::to_string).collect(),
-                            requests: entry.requests,
-                        });
-                        if entry.fold_receipts.len() > 16 {
-                            let excess = entry.fold_receipts.len() - 16;
-                            entry.fold_receipts.drain(0..excess);
                         }
+                        let outcome = if applied.errors.is_empty() {
+                            "applied"
+                        } else if applied.blocks.is_empty() {
+                            "refused"
+                        } else {
+                            "partial"
+                        };
+                        entry.metrics.fold_applied += applied.blocks.len() as u64;
+                        if applied.blocks.is_empty() {
+                            entry.metrics.fold_refused += 1;
+                        } else if !applied.errors.is_empty() {
+                            entry.metrics.fold_partial += 1;
+                        }
+                        entry.last_nudge = None;
+                        entry.nudge_pending = false;
+                        entry.nudge_ignored_counted = false;
+                        // Close the journal, then remember the exchange so a replay
+                        // of this call returns exactly this text and block count.
+                        if let Some(journal) = entry.fold_journal.last_mut() {
+                            journal.phase = "end".to_string();
+                        }
+                        if let Some(call_id) = &call_id
+                            && !applied.blocks.is_empty()
+                        {
+                            entry.fold_receipts.push(FoldReceipt {
+                                call_id: call_id.clone(),
+                                text: text.clone(),
+                                blocks: applied.blocks.iter().map(ToString::to_string).collect(),
+                                requests: entry.requests,
+                            });
+                            if entry.fold_receipts.len() > 16 {
+                                let excess = entry.fold_receipts.len() - 16;
+                                entry.fold_receipts.drain(0..excess);
+                            }
+                        }
+                        entry.fold_in_flight = false;
+                        (text, Some(outcome), Some(applied.blocks.len() as u32))
                     }
-                    entry.fold_in_flight = false;
-                    (
-                        text,
-                        Some(outcome),
-                        Some(applied.blocks.len() as u32),
-                    )
+                    Err(err) => (
+                        format!("[compress refused: {err}]"),
+                        Some("refused"),
+                        Some(0),
+                    ),
                 }
-                Err(err) => (format!("[compress refused: {err}]"), Some("refused"), Some(0)),
-            },
+            }
             "acp_retrieve" | "retrieve" => match tool::parse_retrieve(args) {
                 // P2: `mode: "original"` is the documented spelling of
                 // `retrieve_raw`; both reach the same explicit raw path.
@@ -2544,7 +2144,11 @@ impl Store {
                     let (text, outcome) = retrieve_raw(entry, artifacts.as_ref(), key, args);
                     (text, outcome, None)
                 }
-                Ok(refs) => (tool::render_retrieval(&entry.session.retrieve(&refs)), Some("success"), None),
+                Ok(refs) => (
+                    tool::render_retrieval(&entry.session.retrieve(&refs)),
+                    Some("success"),
+                    None,
+                ),
                 Err(err) => (format!("[retrieve refused: {err}]"), Some("refused"), None),
             },
             "acp_retrieve_raw" | "retrieve_raw" => {
@@ -2581,7 +2185,11 @@ impl Store {
                         }
                     }
                 }
-                Err(err) => (format!("[decompress refused: {err}]"), Some("refused"), None),
+                Err(err) => (
+                    format!("[decompress refused: {err}]"),
+                    Some("refused"),
+                    None,
+                ),
             },
             // Phase 3.3: explicit fresh-window reset. Never automatic: it drops
             // the current window's blocks and refs, so the host hands back a
@@ -2636,7 +2244,11 @@ impl Store {
                     let tail_start = entry.last_messages.len().saturating_sub(keep_recent);
                     let mut header = format!(
                         "## Fresh window (explicit reset)\nreason: {}\ndropped folded blocks: {dropped_blocks}\nkept tail: last {} of {} messages\n",
-                        if reason.is_empty() { "(none given)" } else { &reason },
+                        if reason.is_empty() {
+                            "(none given)"
+                        } else {
+                            &reason
+                        },
                         entry.last_messages.len().saturating_sub(tail_start),
                         entry.last_messages.len(),
                     );
@@ -2663,6 +2275,8 @@ impl Store {
                         render: RenderStrategy::TextOnly,
                         now: now_ms(),
                     });
+                    entry.history.reset = true;
+                    entry.history.replace = true;
                     entry.session = fresh;
                     entry.tokens = token_count;
                     entry.last_messages = messages;
@@ -2693,7 +2307,12 @@ impl Store {
                         format!(
                             "{} archived original(s) still reachable: {}",
                             artifacts.len(),
-                            artifacts.iter().take(8).cloned().collect::<Vec<_>>().join(", ")
+                            artifacts
+                                .iter()
+                                .take(8)
+                                .cloned()
+                                .collect::<Vec<_>>()
+                                .join(", ")
                         )
                     };
                     entry.window_resets.push(WindowReset {
@@ -2715,7 +2334,7 @@ impl Store {
                     );
                     (text, Some("success"), None)
                 }
-            },
+            }
             "acp_search" | "search" | "search_context" => match tool::parse_search(args) {
                 Ok(search) => (
                     tool::render_search(&entry.session.search(&search.query, search.limit)),
@@ -2733,72 +2352,95 @@ impl Store {
                 )
             }
             "artifact_info" | "artifact.info" => {
-                let result = artifact_target(entry, artifacts.as_ref(), args, key)
-                    .and_then(|meta| {
+                let result =
+                    artifact_target(entry, artifacts.as_ref(), args, key).and_then(|meta| {
                         serde_json::to_string_pretty(&meta)
                             .map_err(|e| format!("artifact.info serialize: {e}"))
                     });
                 match result {
                     Ok(text) => (text, Some("success"), None),
-                    Err(err) => (format!("[artifact.info unavailable: {err}]"), Some("refused"), None),
+                    Err(err) => (
+                        format!("[artifact.info unavailable: {err}]"),
+                        Some("refused"),
+                        None,
+                    ),
                 }
             }
             "artifact_read" | "artifact.read" => {
-                let result = artifact_target(entry, artifacts.as_ref(), args, key).and_then(|meta| {
-                    let offset = args.get("offset").and_then(Value::as_u64).unwrap_or(0);
-                    let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(8_192);
-                    artifacts
-                        .as_ref()
-                        .ok_or_else(|| "no artifact store".to_string())?
-                        .read(&meta.artifact_id, offset, limit)
-                        .map_err(|e| e.to_string())
-                });
+                let result =
+                    artifact_target(entry, artifacts.as_ref(), args, key).and_then(|meta| {
+                        let offset = args.get("offset").and_then(Value::as_u64).unwrap_or(0);
+                        let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(8_192);
+                        artifacts
+                            .as_ref()
+                            .ok_or_else(|| "no artifact store".to_string())?
+                            .read(&meta.artifact_id, offset, limit)
+                            .map_err(|e| e.to_string())
+                    });
                 match result {
                     Ok(read) => {
                         entry.metrics.artifact_reads += 1;
                         entry.metrics.artifact_read_bytes += read.text.len() as u64;
                         match serde_json::to_string(&read) {
                             Ok(text) => (text, Some("success"), None),
-                            Err(err) => (format!("[artifact.read serialize: {err}]"), Some("refused"), None),
+                            Err(err) => (
+                                format!("[artifact.read serialize: {err}]"),
+                                Some("refused"),
+                                None,
+                            ),
                         }
                     }
-                    Err(err) => (format!("[artifact.read unavailable: {err}]"), Some("refused"), None),
+                    Err(err) => (
+                        format!("[artifact.read unavailable: {err}]"),
+                        Some("refused"),
+                        None,
+                    ),
                 }
             }
             "artifact_search" | "artifact.search" => {
-                let result = artifact_target(entry, artifacts.as_ref(), args, key).and_then(|meta| {
-                    let query = args
-                        .get("query")
-                        .and_then(Value::as_str)
-                        .ok_or_else(|| "artifact.search needs query".to_string())?;
-                    let limit = args
-                        .get("limit")
-                        .and_then(Value::as_u64)
-                        .unwrap_or(5) as usize;
-                    let max_bytes = args
-                        .get("max_bytes")
-                        .and_then(Value::as_u64)
-                        .unwrap_or(4_096);
-                    artifacts
-                        .as_ref()
-                        .ok_or_else(|| "no artifact store".to_string())?
-                        .search(&meta.artifact_id, query, limit, max_bytes)
-                        .map_err(|e| e.to_string())
-                });
+                let result =
+                    artifact_target(entry, artifacts.as_ref(), args, key).and_then(|meta| {
+                        let query = args
+                            .get("query")
+                            .and_then(Value::as_str)
+                            .ok_or_else(|| "artifact.search needs query".to_string())?;
+                        let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(5) as usize;
+                        let max_bytes = args
+                            .get("max_bytes")
+                            .and_then(Value::as_u64)
+                            .unwrap_or(4_096);
+                        artifacts
+                            .as_ref()
+                            .ok_or_else(|| "no artifact store".to_string())?
+                            .search(&meta.artifact_id, query, limit, max_bytes)
+                            .map_err(|e| e.to_string())
+                    });
                 match result {
                     Ok(search) => {
                         entry.metrics.artifact_reads += 1;
                         entry.metrics.artifact_read_bytes += search.returned_bytes;
                         match serde_json::to_string(&search) {
                             Ok(text) => (text, Some("success"), None),
-                            Err(err) => (format!("[artifact.search serialize: {err}]"), Some("refused"), None),
+                            Err(err) => (
+                                format!("[artifact.search serialize: {err}]"),
+                                Some("refused"),
+                                None,
+                            ),
                         }
                     }
-                    Err(err) => (format!("[artifact.search unavailable: {err}]"), Some("refused"), None),
+                    Err(err) => (
+                        format!("[artifact.search unavailable: {err}]"),
+                        Some("refused"),
+                        None,
+                    ),
                 }
             }
             other => (format!("[unknown tool: {other}]"), Some("refused"), None),
-        }).await
+        })();
+        if write && let Err(e) = self.persist(key, &mut guard).await {
+            return (e, Some("storage_error"), None);
+        }
+        result
     }
 
     /// Record which wire and upstream this conversation is being served on,
@@ -2838,7 +2480,7 @@ impl Store {
             entry.model = request_model.map(str::to_string);
         }
         entry.last_seen = now_ms();
-        self.persist(key, entry).await;
+        self.save_metrics(key, &mut guard).await;
     }
 
     /// Directory for the per-request usage ledger.  `None` for an in-memory
@@ -3007,26 +2649,7 @@ impl Store {
         })
     }
 
-    /// Panel rows straight from SQLite. The metadata document written with
-    /// every snapshot already carries every counter the panel shows, so one
-    /// query replaces the index walk.
-    async fn session_rows_from_db(&self) -> Option<Vec<Value>> {
-        let db = self.db.as_ref()?;
-        let documents = db.meta_json_all().await.ok()?;
-        let mut rows: Vec<Value> = documents
-            .iter()
-            .filter_map(|document| serde_json::from_str::<SnapshotMeta>(document).ok())
-            .filter(|meta| meta.version <= META_VERSION)
-            .map(|meta| Self::row_from_meta(&meta))
-            .collect();
-        rows.sort_by_key(|session| std::cmp::Reverse(session["lastSeen"].as_u64().unwrap_or(0)));
-        Some(rows)
-    }
-
     async fn session_rows(&self) -> Vec<Value> {
-        if let Some(rows) = self.session_rows_from_db().await {
-            return rows;
-        }
         let mut index = self.index.read().await.clone();
         let slots = self.inner.lock().await.clone();
         let mut sessions = Vec::new();
@@ -3221,8 +2844,7 @@ impl Store {
         };
         let mut inputs = Vec::new();
         for range in ranges {
-            let Some(text) = message_slice_text(&entry.last_messages, &range.start, &range.end)
-            else {
+            let Some(text) = message_slice_text(entry, &range.start, &range.end) else {
                 continue;
             };
             inputs.push(crate::summarizer::RangeInput {
@@ -3613,9 +3235,8 @@ fn render_message(message: &Message) -> String {
 
 /// The raw text of one contiguous range, for the external summarizer chain.
 ///
-/// `last_messages` is the last projected request, so its refs are the message
-/// positions (1-based). `None` when the span is outside it or has no content.
-fn message_slice_text(messages: &[Message], start: &Boundary, end: &Boundary) -> Option<String> {
+/// Assigned refs survive edits and compaction; positions do not.
+fn message_slice_text(entry: &Entry, start: &Boundary, end: &Boundary) -> Option<String> {
     let (Boundary::Message(start), Boundary::Message(end)) = (start, end) else {
         return None;
     };
@@ -3623,9 +3244,11 @@ fn message_slice_text(messages: &[Message], start: &Boundary, end: &Boundary) ->
         return None;
     }
     let mut text = String::new();
-    for (position, message) in messages.iter().enumerate() {
-        let reference = position as u32 + 1;
-        if reference < start.index() || reference > end.index() {
+    for message in &entry.last_messages {
+        let Some(reference) = entry.session.state().refs.ref_of(&message.id) else {
+            continue;
+        };
+        if reference < *start || reference > *end {
             continue;
         }
         text.push_str(&render_message(message));
@@ -3655,11 +3278,9 @@ fn archive_fold_spans(
             continue;
         };
         let span = format!("{start}–{end}");
-        let Some(text) = message_slice_text(
-            &entry.last_messages,
-            &Boundary::Message(start),
-            &Boundary::Message(end),
-        ) else {
+        let Some(text) =
+            message_slice_text(entry, &Boundary::Message(start), &Boundary::Message(end))
+        else {
             entry.metrics.fold_archive_skipped += 1;
             continue;
         };
@@ -3860,7 +3481,7 @@ pub fn apply_external_summaries(args: &Value, summaries: &[String]) -> Value {
     json!({ "ranges": rewritten })
 }
 
-fn message_range_chars(messages: &[Message], ranges: &[RequestedRange]) -> Option<usize> {
+fn message_range_chars(entry: &Entry, ranges: &[RequestedRange]) -> Option<usize> {
     let mut total = 0usize;
     for range in ranges {
         let (Boundary::Message(start), Boundary::Message(end)) = (&range.start, &range.end) else {
@@ -3869,9 +3490,11 @@ fn message_range_chars(messages: &[Message], ranges: &[RequestedRange]) -> Optio
         if start.index() == 0 || end.index() < start.index() {
             return None;
         }
-        for (position, message) in messages.iter().enumerate() {
-            let reference = position as u32 + 1;
-            if reference >= start.index() && reference <= end.index() {
+        for message in &entry.last_messages {
+            let Some(reference) = entry.session.state().refs.ref_of(&message.id) else {
+                continue;
+            };
+            if reference >= *start && reference <= *end {
                 total += content_chars(&message.content);
             }
         }
@@ -3923,8 +3546,13 @@ fn artifact_belongs_to_entry(entry: &Entry, meta: &ArtifactMetadata) -> bool {
     {
         return true;
     }
-    if entry.last_messages.is_empty() {
-        return false;
+    if !entry.history.rows.is_empty() {
+        return entry.history.rows.iter().any(|row| {
+            let id = row.message.id.as_str();
+            id == meta.source_message_id
+                || meta.source_message_ids.iter().any(|source| source == id)
+                || row.artifacts.contains(&meta.artifact_id)
+        });
     }
     for message in &entry.last_messages {
         if meta.source_message_id == message.id.as_str()
@@ -4443,6 +4071,8 @@ mod tests {
     #[tokio::test]
     async fn fold_economics_multiply_by_requests_after_each_fold() {
         let mut entry = Entry {
+            version: 0,
+            history: records::History::default(),
             session: Session::new(Config::new(1_000)),
             context_limit: 1_000,
             tokens: 0,
@@ -4986,36 +4616,6 @@ mod tests {
         );
         assert_eq!(store.storage_json().await["sessions"], 1);
 
-        // A legacy JSON snapshot is imported once into SQLite, without
-        // materializing the session into memory.
-        let bytes = store
-            .db
-            .as_ref()
-            .expect("sqlite backend")
-            .snapshot("lazy-key")
-            .await
-            .expect("snapshot read")
-            .expect("snapshot body");
-        let meta = store
-            .index
-            .read()
-            .await
-            .get("lazy-key")
-            .cloned()
-            .expect("indexed meta");
-        let legacy = std::env::temp_dir().join(format!("bili-rust-legacy-import-{}", now_ms()));
-        fs::create_dir_all(&legacy).expect("legacy dir");
-        fs::write(legacy.join(Store::snapshot_name("lazy-key")), &bytes).expect("legacy snapshot");
-        fs::write(
-            legacy.join(Store::meta_name("lazy-key")),
-            serde_json::to_vec(&meta).expect("legacy meta"),
-        )
-        .expect("legacy meta write");
-        let migrated = Store::with_dir(legacy.clone()).await;
-        assert_eq!(migrated.loaded_count().await, 0);
-        assert_eq!(migrated.index_count().await, 1);
-        assert!(legacy.join("sessions.db").exists());
-        let _ = fs::remove_dir_all(legacy);
         let _ = fs::remove_dir_all(dir);
     }
 
@@ -5085,83 +4685,6 @@ mod tests {
             .expect("no-samples row");
         assert_eq!(empty["cacheHitPct"], serde_json::Value::Null);
         assert_eq!(empty["cacheHitPctScope"], "cumulative");
-    }
-
-    #[tokio::test]
-    async fn legacy_snapshot_stays_null_after_a_new_request() {
-        let source = std::env::temp_dir().join(format!("bili-rust-legacy-src-{}", now_ms()));
-        let key = "legacy-hit";
-        let bytes = {
-            let store = Store::with_dir(source.clone()).await;
-            store
-                .with_entry(key, 200_000, |entry| {
-                    entry.protocol = "anthropic".to_string();
-                    entry.upstream = "http://127.0.0.1:9".to_string();
-                })
-                .await;
-            store
-                .record_usage(
-                    key,
-                    Some("m"),
-                    Usage {
-                        input: 100,
-                        cached: 900,
-                        output: 5,
-                        context: 1000,
-                    },
-                )
-                .await;
-            store
-                .db
-                .as_ref()
-                .expect("sqlite backend")
-                .snapshot(key)
-                .await
-                .expect("snapshot read")
-                .expect("snapshot body")
-        };
-        // Simulate a snapshot written before D-2.2: the cumulative denominator
-        // and its completeness marker are absent.
-        let mut value: Value = serde_json::from_slice(&bytes).expect("snapshot json");
-        let object = value.as_object_mut().expect("snapshot object");
-        object.remove("context_tokens_total");
-        object.remove("context_tokens_total_complete");
-        let dir = std::env::temp_dir().join(format!("bili-rust-legacy-hit-{}", now_ms()));
-        fs::create_dir_all(&dir).expect("legacy dir");
-        fs::write(
-            dir.join(Store::snapshot_name(key)),
-            serde_json::to_vec(&value).expect("snapshot bytes"),
-        )
-        .expect("legacy snapshot");
-        let _ = fs::remove_dir_all(source);
-
-        let store = Store::with_dir(dir.clone()).await;
-        store.with_entry(key, 200_000, |_| ()).await;
-        // New data alone cannot prove the pre-D-2.2 denominator history.
-        store
-            .record_usage(
-                key,
-                Some("m"),
-                Usage {
-                    input: 90,
-                    cached: 10,
-                    output: 1,
-                    context: 100,
-                },
-            )
-            .await;
-        let stats = store.stats_json().await;
-        let row = stats["sessions"]
-            .as_array()
-            .expect("stats rows")
-            .iter()
-            .find(|row| row["id"] == key)
-            .expect("legacy row");
-        assert_eq!(row["cacheHitPctScope"], "cumulative");
-        assert_eq!(row["cacheHitPct"], Value::Null);
-        assert_eq!(row["cacheSamples"], 2);
-        assert_eq!(row["cachedTokens"], 910);
-        let _ = fs::remove_dir_all(dir);
     }
 
     #[tokio::test]
@@ -5955,7 +5478,15 @@ mod tests {
         let meta = artifacts
             .put("must survive", "m1", None, Some("Bash"), None)
             .expect("artifact");
-        fs::write(dir.join("broken-session.json"), b"{ not a snapshot").expect("corrupt snapshot");
+        store.prepare("broken", 200_000, &[], 0, None).await;
+        let mut change = crate::storage::Change {
+            key: "broken".into(),
+            version: 1,
+            ..Default::default()
+        };
+        change.records.push((0, 0, b"invalid".to_vec()));
+        store.db.as_ref().unwrap().commit(change).await.unwrap();
+        store.inner.lock().await.clear();
         let err = store
             .cleanup_artifacts(now_ms() + 10_000, 0)
             .await
