@@ -4,7 +4,7 @@
 [![docs.rs](https://docs.rs/billion-context/badge.svg)](https://docs.rs/billion-context)
 [![license](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
-**English** · [简体中文](README.zh-CN.md)
+**English** · [简体中文](README.zh-CN.md) · [Pi extension](plugins/pi/README.md)
 
 A Rust rewrite of the core mechanism in [`ranxianglei/billion-context`](https://github.com/ranxianglei/billion-context) — ref assignment, folding, the 3-tier LSM, nudge cadence, cross-turn reconciliation — for embedding in any Rust program.
 
@@ -14,7 +14,8 @@ The original is a TypeScript ACP proxy. Its kernel (`kernel/`, npm package `acp-
 billion-context/        pure engine: message → ref → fold → recover. No IO, no async, no unsafe
 billion-context-wire/   protocol layer: Anthropic / OpenAI wire types, lossless to the IR
 billion-context-tool/   tool layer: folding, retrieval, search and status as tools a model can call
-billion-context-proxy/  optional axum host: /bili forwarding, plugin API, admin routes
+billion-context-proxy/  optional axum host: /bili forwarding, plugin API, admin routes, local Pi service
+plugins/pi/             standalone Pi extension, incremental sync over a Unix domain socket
 ```
 
 The default build has **zero dependencies** (`serde` and the real tokenizer are opt-in features), contains no `unsafe` (`#![forbid(unsafe_code)]`), and is fully synchronous.

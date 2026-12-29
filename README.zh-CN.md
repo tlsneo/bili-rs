@@ -6,7 +6,7 @@
 
 [English](README.md) · **简体中文**
 
-[Rust 会话性能实测](docs/rust-session-performance-results.md) · [实施方案](docs/rust-session-performance-plan.md) · [架构决策与后续 Pi 规划](docs/adr/0001-pi-local-context-engine.md)
+[Pi 插件安装与使用](plugins/pi/README.md) · [Rust 会话性能实测](docs/rust-session-performance-results.md) · [实施方案](docs/rust-session-performance-plan.md) · [架构决策](docs/adr/0001-pi-local-context-engine.md)
 
 [`ranxianglei/billion-context`](https://github.com/ranxianglei/billion-context) 的核心机制（引用分配、折叠、3 层 LSM、nudge 节奏、跨回合去重）用 Rust 重写，供任意 Rust 程序嵌入使用。
 
@@ -16,7 +16,8 @@
 billion-context/               纯引擎：消息 → 引用 → 折叠 → 恢复，零 IO、零异步、零 unsafe
 billion-context-wire/          协议层：Anthropic / OpenAI 的 wire types，与 IR 无损互转
 billion-context-tool/          工具层：把折叠/恢复包装成模型可直接调用的 tool
-billion-context-proxy/         可选 axum 宿主：/bili 转发、插件 API、管理端点
+billion-context-proxy/         可选 axum 宿主：/bili 转发、插件 API、管理端点、Pi 本地服务
+plugins/pi/                    单独安装的 Pi 扩展，通过 Unix Domain Socket 同步上下文
 ```
 
 默认构建**零依赖**（`serde` 与真分词器都是可选 feature），无 `unsafe`（`#![forbid(unsafe_code)]`），全部同步。
