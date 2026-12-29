@@ -772,7 +772,7 @@ impl Store {
     pub async fn storage_json(&self) -> Value {
         let (loaded, bytes_cached) = {
             let cache = self.inner.lock().await;
-            (cache.slots.len(), cache.bytes)
+            (cache.loaded_count(), cache.bytes)
         };
         let indexed = self.index.read().await.len();
         let dir = self.dir.as_deref().cloned().unwrap_or_default();
@@ -3037,7 +3037,7 @@ impl Store {
 
     #[cfg(test)]
     async fn loaded_count(&self) -> usize {
-        self.inner.lock().await.slots.len()
+        self.inner.lock().await.loaded_count()
     }
 
     #[cfg(test)]
@@ -4854,6 +4854,7 @@ mod tests {
                 .await
                 .unwrap();
             assert_eq!(store.index.read().await["restart-key"].input_tokens, 120);
+            assert_eq!(store.storage_json().await["loadedSessions"], 0);
             assert_eq!(store.inner.lock().await.bytes, 0);
             let status = store
                 .status_json("restart-key")

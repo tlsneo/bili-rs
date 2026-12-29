@@ -30,6 +30,11 @@ impl Cache {
         item.slot.clone()
     }
 
+    pub fn loaded_count(&self) -> usize {
+        // A billing-only update can acquire a slot without loading an entry.
+        self.slots.values().filter(|item| item.bytes != 0).count()
+    }
+
     fn resize(&mut self, key: &str, bytes: usize) {
         let item = self.slots.get_mut(key).unwrap();
         self.bytes = self.bytes - item.bytes + bytes;
