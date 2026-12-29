@@ -1739,11 +1739,19 @@ async fn plugin_tool_handler(
     // the gate and the dispatcher disagree on names the alias table covers but
     // the match arms do not, so a call the gate approved would land in the
     // `[unknown tool]` fallback and report `refused`.
-    let args = external_summary_args(&state, &key, canonical, args).await;
-    let (text, outcome, blocks) = state.sessions.tool(&key, limit, canonical, &args).await;
-    if outcome == Some("storage_error") {
+    let call_id = parsed.get("toolCallId").and_then(Value::as_str);
+    let external = external_summary(&state, &key, canonical, &args).await;
+    let (text, outcome, blocks) = state
+        .sessions
+        .dispatch(&key, limit, canonical, &args, call_id, external)
+        .await;
+    if matches!(outcome, Some("storage_error" | "conflict")) {
         return (
-            StatusCode::INTERNAL_SERVER_ERROR,
+            if outcome == Some("conflict") {
+                StatusCode::CONFLICT
+            } else {
+                StatusCode::INTERNAL_SERVER_ERROR
+            },
             axum::Json(json!({"ok": false, "error": text})),
         )
             .into_response();
@@ -1769,25 +1777,23 @@ async fn plugin_tool_handler(
 /// Optional external-summary preflight for a `compress` tool call
 /// (`compress.externalSummary`, plan §2.1).
 ///
-/// Returns the args unchanged whenever the chain is off, the tool is something
+/// Keeps the model-authored summary whenever the chain is off, the tool is something
 /// else, or the summarizer produced nothing. Fail-open is deliberate: keeping
 /// the model's own summary keeps a fold landable when the cheap model is down,
 /// which is the difference from the Node proxy documented in §2.8.
-async fn external_summary_args(
+async fn external_summary(
     state: &Arc<AppState>,
     key: &str,
     tool_name: &str,
-    args: Value,
-) -> Value {
+    args: &Value,
+) -> Option<(u64, summarizer::SummaryBatch)> {
     if tool_name != "compress" && tool_name != "acp_compress" {
-        return args;
+        return None;
     }
-    let Some(chain) = external_summary_chain() else {
-        return args;
-    };
-    let inputs = state.sessions.range_inputs(key, &args).await;
+    let chain = external_summary_chain()?;
+    let (version, inputs) = state.sessions.range_inputs(key, args).await?;
     if inputs.is_empty() {
-        return args;
+        return None;
     }
     match summarizer::summarize(&chain, &inputs).await {
         Some(batch) => {
@@ -1800,17 +1806,13 @@ async fn external_summary_args(
                 batch.calls,
                 batch.estimated_calls
             );
-            state
-                .sessions
-                .record_summary_usage(key, false, &batch)
-                .await;
-            session_store::apply_external_summaries(&args, &batch.summaries)
+            Some((version, batch))
         }
         None => {
             eprintln!(
                 "[billion-context-proxy] compress.externalSummary: chain produced no summary, folding with the model-authored text"
             );
-            args
+            None
         }
     }
 }

@@ -305,18 +305,6 @@ struct FoldJournal {
     note: String,
 }
 
-/// Reply of a landed `compress`, kept so the same `tool_call_id` replays the
-/// recorded exchange instead of folding the range a second time.
-#[derive(Clone, Debug, Serialize, Deserialize)]
-struct FoldReceipt {
-    call_id: String,
-    text: String,
-    #[serde(default)]
-    blocks: Vec<String>,
-    #[serde(default)]
-    requests: u64,
-}
-
 /// Compaction observability. Estimates and provider facts remain separate:
 /// `estimate_vs_provider_delta` is only accumulated when a provider context
 /// number is present, and is signed (`provider - estimate`).
@@ -542,10 +530,8 @@ pub struct Entry {
     /// stale archive could no longer be addressed safely.
     #[serde(skip)]
     fold_archives: Vec<FoldArchive>,
-    /// P3 §2.2: fold transaction journal + replay receipts. Both are capped and
-    /// persisted so a restart can see an unclosed fold and replay a landed call.
+    /// Recent exchanges for diagnostics. Durable receipts live outside the entry.
     fold_journal: Vec<FoldJournal>,
-    fold_receipts: Vec<FoldReceipt>,
     /// True only while the host is inside `apply_compression` for this entry.
     #[serde(skip)]
     fold_in_flight: bool,
@@ -971,7 +957,6 @@ impl Store {
             fallback_last_requests: None,
             fold_archives: Vec::new(),
             fold_journal: Vec::new(),
-            fold_receipts: Vec::new(),
             fold_in_flight: false,
             min_compress_range: None,
             max_summary_length: None,
@@ -1008,9 +993,7 @@ impl Store {
             // Refs and block ids are re-allocated for the new window; an old
             // archive could no longer be resolved to the same span.
             entry.fold_archives.clear();
-            // Journal/receipts are keyed by the old window's spans too.
             entry.fold_journal.clear();
-            entry.fold_receipts.clear();
             entry.fold_in_flight = false;
             entry.speculation = None;
             entry.speculation_in_flight = false;
@@ -1928,12 +1911,26 @@ impl Store {
         }).await
     }
 
+    #[cfg(test)]
     pub async fn tool(
         &self,
         key: &str,
         context_limit: u32,
         name: &str,
         args: &Value,
+    ) -> (String, Option<&'static str>, Option<u32>) {
+        self.dispatch(key, context_limit, name, args, None, None)
+            .await
+    }
+
+    pub async fn dispatch(
+        &self,
+        key: &str,
+        context_limit: u32,
+        name: &str,
+        args: &Value,
+        tool_call_id: Option<&str>,
+        external: Option<(u64, crate::summarizer::SummaryBatch)>,
     ) -> (String, Option<&'static str>, Option<u32>) {
         let now = now_ms();
         let artifacts = self.artifacts.clone();
@@ -1950,6 +1947,58 @@ impl Store {
                 | "acp_reset_window"
                 | "reset_window"
         );
+        let call_id = tool_call_id.or_else(|| args.get("tool_call_id").and_then(Value::as_str));
+        // Fingerprint what the host submitted, not a nondeterministic external summary.
+        let mut operation = None;
+        if write && let Some(id) = call_id {
+            let op = match crate::storage::Op::new(format!("tool:{id}"), &(name, args)) {
+                Ok(op) => op,
+                Err(e) => return (e, Some("storage_error"), None),
+            };
+            match self.replay(key, &op).await {
+                Ok(Some(bytes)) => {
+                    let (text, outcome, blocks): (String, String, Option<u32>) =
+                        match serde_json::from_slice(&bytes) {
+                            Ok(result) => result,
+                            Err(e) => return (e.to_string(), Some("storage_error"), None),
+                        };
+                    if let Some(entry) = guard.as_mut() {
+                        entry.metrics.idempotent_replays += 1;
+                    }
+                    let outcome = match outcome.as_str() {
+                        "applied" => "applied",
+                        "partial" => "partial",
+                        "success" => "success",
+                        _ => return ("invalid tool receipt".into(), Some("storage_error"), None),
+                    };
+                    return (text, Some(outcome), blocks);
+                }
+                Ok(None) => operation = Some(op),
+                Err(e) if e == "operation fingerprint conflict" => {
+                    return (e, Some("conflict"), None);
+                }
+                Err(e) => return (e, Some("storage_error"), None),
+            }
+        }
+        let rewritten;
+        let args = if let Some((version, batch)) = external {
+            if guard.as_ref().map(|e| e.version) != Some(version) {
+                return (
+                    "session changed while summarizing; retry the fold".into(),
+                    Some("conflict"),
+                    None,
+                );
+            }
+            let budget = &mut guard.as_mut().unwrap().summary_budget;
+            budget.calls += batch.calls;
+            budget.input_tokens += batch.input_tokens;
+            budget.output_tokens += batch.output_tokens;
+            budget.estimated_calls += batch.estimated_calls;
+            rewritten = apply_external_summaries(args, &batch.summaries);
+            &rewritten
+        } else {
+            args
+        };
         if guard.is_none()
             || (write
                 && guard
@@ -1963,30 +2012,7 @@ impl Store {
             "acp_compress" | "compress" => {
                 match tool::parse_compress(&normalize_compress_args(args)) {
                     Ok(ranges) => {
-                        let call_id = args
-                            .get("tool_call_id")
-                            .and_then(Value::as_str)
-                            .map(str::to_string);
-                        // P3 §2.2: the same tool_call_id arriving twice is a replay
-                        // of an exchange that already landed, not a second fold.
-                        if let Some(call_id) = &call_id
-                            && let Some(receipt) = entry
-                                .fold_receipts
-                                .iter()
-                                .find(|receipt| &receipt.call_id == call_id)
-                        {
-                            entry.metrics.idempotent_replays += 1;
-                            return (
-                                format!(
-                                    "{}\n[idempotent replay: call {call_id} already folded {} block(s) at request {}; nothing was folded again]",
-                                    receipt.text,
-                                    receipt.blocks.len(),
-                                    receipt.requests
-                                ),
-                                Some("success"),
-                                Some(receipt.blocks.len() as u32),
-                            );
-                        }
+                        let call_id = call_id.map(str::to_string);
                         // A speculative candidate holds a snapshot of the blocks it
                         // plans to fold; a foreground fold now would invalidate it.
                         if entry.speculation_in_flight {
@@ -2190,24 +2216,8 @@ impl Store {
                         entry.last_nudge = None;
                         entry.nudge_pending = false;
                         entry.nudge_ignored_counted = false;
-                        // Close the journal, then remember the exchange so a replay
-                        // of this call returns exactly this text and block count.
                         if let Some(journal) = entry.fold_journal.last_mut() {
                             journal.phase = "end".to_string();
-                        }
-                        if let Some(call_id) = &call_id
-                            && !applied.blocks.is_empty()
-                        {
-                            entry.fold_receipts.push(FoldReceipt {
-                                call_id: call_id.clone(),
-                                text: text.clone(),
-                                blocks: applied.blocks.iter().map(ToString::to_string).collect(),
-                                requests: entry.requests,
-                            });
-                            if entry.fold_receipts.len() > 16 {
-                                let excess = entry.fold_receipts.len() - 16;
-                                entry.fold_receipts.drain(0..excess);
-                            }
                         }
                         entry.fold_in_flight = false;
                         (text, Some(outcome), Some(applied.blocks.len() as u32))
@@ -2369,7 +2379,6 @@ impl Store {
                     entry.fold_events.clear();
                     entry.fold_archives.clear();
                     entry.fold_journal.clear();
-                    entry.fold_receipts.clear();
                     entry.context_usage = None;
                     entry.last_prune_requests = None;
                     entry.last_prune_tokens = None;
@@ -2520,6 +2529,13 @@ impl Store {
             }
             other => (format!("[unknown tool: {other}]"), Some("refused"), None),
         })();
+        if let Some(mut op) = operation
+            && matches!(result.1, Some("success" | "applied" | "partial"))
+        {
+            op.result =
+                serde_json::to_vec(&result).expect("tool reply contains only strings and a count");
+            entry.history.pending.op = Some(op);
+        }
         if write && let Err(e) = self.persist(key, guard).await {
             return (e, Some("storage_error"), None);
         }
@@ -2941,27 +2957,21 @@ impl Store {
         &self,
         key: &str,
         args: &Value,
-    ) -> Vec<crate::summarizer::RangeInput> {
+    ) -> Option<(u64, Vec<crate::summarizer::RangeInput>)> {
         let guard = self.existing(key).await;
-        let Some(entry) = guard.as_ref() else {
-            return Vec::new();
-        };
-        let ranges = match tool::parse_compress(&normalize_compress_args(args)) {
-            Ok(ranges) => ranges,
-            Err(_) => return Vec::new(),
-        };
+        let entry = guard.as_ref()?;
+        let ranges = tool::parse_compress(&normalize_compress_args(args)).ok()?;
         let mut inputs = Vec::new();
         for range in ranges {
-            let Some(text) = message_slice_text(entry, &range.start, &range.end) else {
-                continue;
-            };
+            // Skipping one span would attach every later summary to the wrong range.
+            let text = message_slice_text(entry, &range.start, &range.end)?;
             inputs.push(crate::summarizer::RangeInput {
                 label: format!("{}–{}", range.start, range.end),
                 topic: range.topic.clone(),
                 text,
             });
         }
-        inputs
+        Some((entry.version, inputs))
     }
 
     pub async fn status_json(&self, key: &str) -> Option<Value> {
@@ -4233,7 +4243,6 @@ mod tests {
             fallback_last_requests: None,
             fold_archives: Vec::new(),
             fold_journal: Vec::new(),
-            fold_receipts: Vec::new(),
             fold_in_flight: false,
             min_compress_range: None,
             max_summary_length: None,
@@ -6118,9 +6127,22 @@ mod tests {
         let (first, outcome, blocks) = store.tool("idem-live", 200_000, "compress", &args).await;
         assert_eq!(outcome, Some("applied"), "{first}");
         assert_eq!(blocks, Some(1));
+        drop(store);
+        let store = Store::with_dir(dir.clone()).await;
         let (second, outcome, blocks) = store.tool("idem-live", 200_000, "compress", &args).await;
-        assert_eq!(outcome, Some("success"), "{second}");
-        assert!(second.contains("idempotent replay"), "{second}");
+        assert_eq!(outcome, Some("applied"), "{second}");
+        assert_eq!(second, first);
+        let conflict = store
+            .dispatch(
+                "idem-live",
+                200_000,
+                "decompress",
+                &json!({"blockId":"b1"}),
+                Some("call-77"),
+                None,
+            )
+            .await;
+        assert_eq!(conflict.1, Some("conflict"));
         assert_eq!(
             blocks,
             Some(1),
