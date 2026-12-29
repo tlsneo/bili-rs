@@ -38,6 +38,7 @@ mod db;
 mod redb_store;
 mod storage;
 mod dsh_compaction;
+mod message_record;
 mod openai;
 mod pricing;
 mod prune;

@@ -1092,7 +1092,7 @@ impl Store {
         index
     }
 
-    fn artifact_ids_in_text(text: &str) -> Vec<String> {
+    pub(crate) fn artifact_ids_in_text(text: &str) -> Vec<String> {
         let mut ids = Vec::new();
         for segment in text.split("[artifact ").skip(1) {
             let token = segment
