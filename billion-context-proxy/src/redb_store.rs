@@ -202,6 +202,10 @@ fn write_batch(
             results.push(Ok(Commit::Applied));
         }
     }
+    #[cfg(test)]
+    if !batch.is_empty() && std::env::var_os("REDB_CRASH_BEFORE_COMMIT").is_some() {
+        std::process::exit(71);
+    }
     txn.commit()?;
     Ok(results)
 }
@@ -211,10 +215,8 @@ mod tests {
     use super::*;
     use crate::storage::Op;
 
-    #[tokio::test]
-    async fn conflict_and_replay_are_atomic_across_reopen() -> Result<()> {
-        let path = std::env::temp_dir().join(format!("{}.redb", uuid::Uuid::new_v4()));
-        let change = |id: &str, n: u8| Change {
+    fn change(id: &str, n: u8) -> Change {
+        Change {
             key: "s".into(),
             version: 0,
             meta: vec![n],
@@ -225,7 +227,66 @@ mod tests {
                 fingerprint: [n; 32],
                 result: vec![n],
             }),
-        };
+        }
+    }
+
+    #[tokio::test]
+    async fn crash_before_commit_or_ack() -> Result<()> {
+        use std::{env, process};
+
+        if let Some(path) = env::var_os("REDB_CRASH_DB") {
+            let db = Database::create(Path::new(&path)).map_err(err)?;
+            let (reply, _ack) = oneshot::channel();
+            let batch = [(change("a", 1), reply)];
+            let results = write_batch(&db, &batch).map_err(err)?;
+            assert!(matches!(results.as_slice(), [Ok(Commit::Applied)]));
+            // The writer has committed but hasn't sent its reply yet.
+            process::exit(72);
+        }
+
+        for committed in [false, true] {
+            let path = env::temp_dir().join(format!("{}.redb", uuid::Uuid::new_v4()));
+            let mut child = process::Command::new(env::current_exe().map_err(err)?);
+            child
+                .arg("--exact")
+                .arg(thread::current().name().unwrap())
+                .env("REDB_CRASH_DB", &path);
+            if !committed {
+                child.env("REDB_CRASH_BEFORE_COMMIT", "1");
+            }
+            let status = child.status().map_err(err)?;
+            assert_eq!(status.code(), Some(if committed { 72 } else { 71 }));
+
+            let store = RedbStore::open(&path)?;
+            if !committed {
+                assert!(store.index()?.is_empty());
+                assert!(store.read("s", 1, 0, u64::MAX)?.is_empty());
+                assert!(store.blobs(&[[1; 32]]).is_err());
+                assert_eq!(store.receipt("s", "a")?, None);
+                assert!(matches!(
+                    store.commit(change("a", 1)).await?,
+                    Commit::Applied
+                ));
+            }
+            assert!(matches!(store.commit(change("a", 1)).await?, Commit::Replay(v) if v == [1]));
+            {
+                let txn = store.db.begin_read().map_err(err)?;
+                let sessions = txn.open_table(SESSIONS).map_err(err)?;
+                let session = sessions.get("s").map_err(err)?.unwrap();
+                assert_eq!(session.value(), (1, &[1][..]));
+            }
+            assert_eq!(store.read("s", 1, 0, u64::MAX)?, [(2, vec![1])]);
+            assert_eq!(store.blobs(&[[1; 32]])?, [vec![1]]);
+            assert_eq!(store.receipt("s", "a")?, Some(([1; 32], vec![1])));
+            drop(store);
+            std::fs::remove_file(path).map_err(err)?;
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn conflict_and_replay_are_atomic_across_reopen() -> Result<()> {
+        let path = std::env::temp_dir().join(format!("{}.redb", uuid::Uuid::new_v4()));
         let store = RedbStore::open(&path)?;
         assert!(matches!(
             store.commit(change("a", 1)).await?,
