@@ -106,6 +106,18 @@ class MigrationTest(unittest.TestCase):
             return result.stdout
 
         self.assertIn("T3 1", run("--dry-run"))
+        db.execute("DELETE FROM refs WHERE ref_num IN (1,3)")
+        db.commit()
+        self.assertIn("T3 1", run("--dry-run"))
+        db.execute("INSERT INTO refs VALUES('old','1','m00005',5)")
+        db.commit()
+        self.assertIn("账本", run("--dry-run", code=2))
+        db.execute("DELETE FROM refs WHERE ref_num=5")
+        db.execute("INSERT INTO messages VALUES('old',5,'other','m00003',3,'old',9)")
+        db.commit()
+        self.assertIn("账本", run("--dry-run", code=2))
+        db.execute("DELETE FROM messages WHERE seq=5")
+        db.commit()
         self.assertFalse(target.exists())
         self.assertIn("已写入并回读：1", run())
         self.assertTrue((target / "pi/sessions.redb").is_file())

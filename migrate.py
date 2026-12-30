@@ -196,6 +196,8 @@ def map_refs(db, sid, parts):
     if not dead.issubset(ledger):
         raise Skip("失效引用不在账本中")
     refs = [None] * max(ledger, default=0)
+    claimed = blocked.union(ledger.values())
+    recovered = {}
     positions = defaultdict(list)
     pinned = {}
     for i, (raw, record, wire) in enumerate(parts):
@@ -223,10 +225,13 @@ def map_refs(db, sid, parts):
             if ref != "BLOCKED" or raw not in blocked:
                 raise Skip("受保护消息与账本不一致")
         elif (
-            ledger.get(n) != raw
+            type(n) is not int
+            or not 1 <= n <= 9_999_999
             or ref != f"m{n:05d}"
             or n in dead
-            or refs[n - 1] is not None
+            or (n <= len(refs) and refs[n - 1] is not None)
+            or (n in ledger and ledger[n] != raw)
+            or (n not in ledger and raw in claimed)
         ):
             raise Skip("消息引用与账本不一致")
         if not body or hashlib.sha256(body).hexdigest() != digest:
@@ -254,8 +259,22 @@ def map_refs(db, sid, parts):
             raise Skip("Pi 消息内容或顺序不匹配")
         previous = matched[raw] = options[j]
         if n is not None:
+            if n not in ledger:
+                # Legacy pruning can drop a binding while the live row still carries it.
+                recovered[n] = raw
+                if n > len(refs):
+                    refs.extend([None] * (n - len(refs)))
             refs[n - 1] = previous
         candidates.append((raw, options))
+    if recovered:
+        ids = set(recovered.values())
+        names = {f"m{n:05d}" for n in recovered}
+        for raw, ref, n in db.execute(
+            "SELECT msg_id, ref, ref_num FROM messages WHERE session_id=? AND (retired_at IS NOT NULL OR ref IS NULL)",
+            (sid,),
+        ):
+            if raw in ids or n in recovered or ref in names:
+                raise Skip("待补引用与其他旧消息冲突，无法确认账本")
     end = len(parts)
     for raw, options in reversed(candidates):
         end = options[bisect_left(options, end) - 1]
