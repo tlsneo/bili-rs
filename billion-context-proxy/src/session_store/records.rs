@@ -28,7 +28,7 @@ fn put(change: &mut Change, kind: u8, seq: u64, value: &impl Serialize) -> Resul
 // Page keys are first ordinals, not page numbers. A delta always starts a new
 // page, even if the previous one wasn't full. Old single-row JSON stays valid.
 // On Pi histories, 192 compressed refs fit a 4 KiB leaf with little slack.
-const PAGE_ROWS: usize = 192;
+pub(super) const PAGE_ROWS: usize = 192;
 
 fn put_page(change: &mut Change, kind: u8, start: u64, rows: &[impl Serialize]) -> Result<()> {
     if let [row] = rows {
@@ -332,6 +332,55 @@ impl Entry {
         );
         put(&mut change, CONTROL, 0, &control)?;
         Ok(change)
+    }
+
+    // Imported Pi spans already have originals in redb. Don't duplicate a whole
+    // 14 GB history in the quota-limited artifact store just to serve a page.
+    pub(super) fn pi_original(
+        &self,
+        db: &dyn Storage,
+        ids: &[MessageId],
+        offset: u64,
+        limit: u64,
+    ) -> Result<(String, Option<u64>)> {
+        let wanted: HashSet<_> = ids.iter().collect();
+        let rows: Vec<_> = self
+            .history
+            .rows
+            .iter()
+            .filter(|row| wanted.contains(&row.message.id))
+            .collect();
+        if rows.is_empty() || rows.len() != wanted.len() {
+            return Err("originals are no longer on this branch".into());
+        }
+        let mut page = String::new();
+        let mut position = 0u64;
+        for row in rows {
+            let blob = db.blobs(&[row.hash])?.pop().ok_or("missing original")?;
+            let message = row.decode(&blob)?;
+            if !row.matches(&message) {
+                return Err("original checksum mismatch".into());
+            }
+            let mut line = render_message(&message);
+            line.push('\n');
+            let mut start = offset.saturating_sub(position).min(line.len() as u64) as usize;
+            while !line.is_char_boundary(start) {
+                start += 1;
+            }
+            let mut end = (start + limit as usize - page.len()).min(line.len());
+            while !line.is_char_boundary(end) {
+                end -= 1;
+            }
+            if end == start && start < line.len() && page.is_empty() {
+                return Err("limit too small for UTF-8 character".into());
+            }
+            page.push_str(&line[start..end]);
+            if end < line.len() {
+                return Ok((page, Some(position + end as u64)));
+            }
+            position += line.len() as u64;
+        }
+        Ok((page, None))
     }
 
     // A reset keeps verbatim originals, even if its tail starts inside a fold.

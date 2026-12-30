@@ -199,10 +199,10 @@ mod tests {
     async fn footer_keeps_totals_when_a_block_is_unfolded() {
         let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
         let mut store = Store::with_dir(dir.clone()).await;
-        let turn = Turn {
+        let turn = |id: &str, context_limit| Turn {
             conversation_id: "s".into(),
-            operation_id: "first".into(),
-            context_limit: 200_000,
+            operation_id: id.into(),
+            context_limit,
             model: "local".into(),
             cursor: None,
             messages: vec![
@@ -211,7 +211,11 @@ mod tests {
                 Message::text("c", Role::User, "Continue"),
             ],
         };
-        store.pi_turn(turn).await.unwrap().unwrap();
+        store
+            .pi_turn(turn("first", 200_000))
+            .await
+            .unwrap()
+            .unwrap();
         let fold = json!({"content": "m00002–m00002 config\nThe user chose a local configuration file and verified it works across restarts."});
         store.tool("s", 200_000, "compress", &fold).await;
         store
@@ -229,13 +233,23 @@ mod tests {
             let state = guard.as_ref().unwrap().session.state();
             assert!(state.content_index.is_empty(), "Pi uses stable message ids");
         }
+        // A migrated session learns its real window only on the first resend.
         store
-            .tool("s", 200_000, "decompress", &json!({"blockId":"b1"}))
+            .pi_turn(turn("resend", 272_000))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(store.pi_footer("s").await.unwrap().tiers, [1, 0, 0]);
+        let args = json!({"refs":["m00002"], "limit":48});
+        let (original, ..) = store.tool("s", 272_000, "retrieve_raw", &args).await;
+        assert!(original.contains("Config details") && original.contains("nextOffset=48"));
+        store
+            .tool("s", 272_000, "decompress", &json!({"blockId":"b1"}))
             .await;
         drop(store);
         let store = Store::with_dir(dir.clone()).await;
         let f = store.pi_footer("s").await.unwrap();
-        assert_eq!((f.compressed, f.decompressed, f.retrieved), (1, 1, 1));
+        assert_eq!((f.compressed, f.decompressed, f.retrieved), (1, 1, 2));
         assert_eq!(f.tiers, [0; 3]);
         assert_eq!(f.tokens, folded.tokens);
         drop(store);

@@ -10,6 +10,8 @@ mod cache;
 #[cfg(test)]
 mod io_test;
 #[cfg(unix)]
+pub mod pi_import;
+#[cfg(unix)]
 pub mod pi_turn;
 mod records;
 use crate::storage::{Commit, Storage};
@@ -973,6 +975,16 @@ impl Store {
         });
         if !protocol.is_empty() && entry.protocol != protocol {
             entry.protocol = protocol.to_owned();
+        }
+        if entry.context_limit != context_limit && protocol == "pi" {
+            // Pi's original ids survive a model switch. The full resend verifies
+            // the branch; only the window policy needs to change.
+            let mut session = self.new_session(context_limit, protocol);
+            std::mem::swap(session.state_mut(), entry.session.state_mut());
+            entry.session = session;
+            entry.context_limit = context_limit;
+            entry.context_usage = None;
+            entry.fixed_overhead_estimate = None;
         }
         if entry.context_limit != context_limit {
             // A resumed conversation can arrive with a different model window;
@@ -2285,7 +2297,8 @@ impl Store {
                 // `retrieve_raw`; both reach the same explicit raw path.
                 Ok(refs) if args.get("mode").and_then(Value::as_str) == Some("original") => {
                     let _ = refs;
-                    let (text, outcome) = retrieve_raw(entry, artifacts.as_ref(), key, args);
+                    let (text, outcome) =
+                        retrieve_raw(entry, artifacts.as_ref(), self.db.as_deref(), args);
                     (text, outcome, None)
                 }
                 Ok(refs) => (
@@ -2296,7 +2309,8 @@ impl Store {
                 Err(err) => (format!("[retrieve refused: {err}]"), Some("refused"), None),
             },
             "acp_retrieve_raw" | "retrieve_raw" => {
-                let (text, outcome) = retrieve_raw(entry, artifacts.as_ref(), key, args);
+                let (text, outcome) =
+                    retrieve_raw(entry, artifacts.as_ref(), self.db.as_deref(), args);
                 (text, outcome, None)
             }
             "acp_decompress" | "decompress" => match tool::parse_decompress(args) {
@@ -3507,7 +3521,7 @@ fn archive_fold_spans(
 fn retrieve_raw(
     entry: &mut Entry,
     artifacts: Option<&ArtifactStore>,
-    _session_id: &str,
+    db: Option<&dyn Storage>,
     args: &Value,
 ) -> (String, Option<&'static str>) {
     let Some(artifacts) = artifacts else {
@@ -3526,6 +3540,8 @@ fn retrieve_raw(
         .unwrap_or(8_192)
         .clamp(1, crate::artifact::MAX_READ_BYTES);
 
+    let pi = db.filter(|_| entry.protocol == "pi");
+    let mut originals = Vec::new();
     let mut targets: Vec<(String, String)> = Vec::new(); // (label, artifact id)
     let mut failures: Vec<String> = Vec::new();
     let mut refs = Vec::new();
@@ -3542,6 +3558,11 @@ fn retrieve_raw(
             .find(|archive| archive.block == block.trim())
         {
             Some(archive) => targets.push((block.trim().to_string(), archive.artifact_id.clone())),
+            None if let Some(db) = pi
+                && let Some(b) = BlockId::parse(block).and_then(|id| entry.session.block(id)) =>
+            {
+                originals.push((b.id.to_string(), db, b.effective.as_slice()));
+            }
             None => {
                 entry.metrics.retrieve_raw_unavailable += 1;
                 failures.push(format!(
@@ -3557,6 +3578,17 @@ fn retrieve_raw(
             failures.push(format!("{label}: not addressable in this session"));
             continue;
         };
+        if let Some(db) = pi
+            && entry
+                .session
+                .state()
+                .blocks
+                .iter()
+                .any(|b| b.effective.contains(raw))
+        {
+            originals.push((label, db, std::slice::from_ref(raw)));
+            continue;
+        }
         match artifacts.resolve_by_message_id(raw.as_str()) {
             Ok(Some(meta)) if artifact_belongs_to_entry(entry, &meta) => {
                 targets.push((label, meta.artifact_id));
@@ -3585,6 +3617,24 @@ fn retrieve_raw(
     let mut out = String::new();
     let mut served = 0u64;
     let mut served_bytes = 0u64;
+    for (label, db, ids) in originals {
+        entry.metrics.retrieve_raw_calls += 1;
+        match entry.pi_original(db, ids, offset, limit) {
+            Ok((page, next)) => {
+                served += 1;
+                served_bytes += page.len() as u64;
+                entry.metrics.retrieve_raw_bytes += page.len() as u64;
+                let more = next
+                    .map(|n| format!(" · nextOffset={n}"))
+                    .unwrap_or_default();
+                out.push_str(&format!("## {label} — Pi original{more}\n{page}\n\n"));
+            }
+            Err(err) => {
+                entry.metrics.retrieve_raw_unavailable += 1;
+                failures.push(format!("{label}: OriginalUnavailable — {err}"));
+            }
+        }
+    }
     for (label, artifact_id) in targets {
         entry.metrics.retrieve_raw_calls += 1;
         match artifacts.read(&artifact_id, offset, limit) {

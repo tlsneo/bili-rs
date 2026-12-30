@@ -262,7 +262,7 @@ fn opts_from_args() -> Options {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.iter().any(|a| a == "--help" || a == "-h") {
         println!(
-            "billion-context-proxy {} — usage: billion-context-proxy [start] [--host H] [--port N] [--passthrough] [--debug] [--cleanup-artifacts] [--usage-source provider|mock]\n  d1b-run --d1b-upstream URL --d1b-model M [--d1b-provider NAME] [--d1b-prompt TEXT] [--d1b-max-calls N] [--d1b-max-input-tokens N] [--d1b-max-output-tokens N] [--d1b-timeout-ms N] [--d1b-cost-cap N] [--d1b-cost-currency CODE] [--d1b-require-cost-cap]\n  (--d1b-cost-cap implies a strict price check: without a usable price the run is refused)",
+            "billion-context-proxy {} — usage: billion-context-proxy [start] [--host H] [--port N] [--passthrough] [--debug] [--cleanup-artifacts] [--usage-source provider|mock]\n  pi-import (--dry-run | DIRECTORY)  (offline, use migrate.py)\n  d1b-run --d1b-upstream URL --d1b-model M [--d1b-provider NAME] [--d1b-prompt TEXT] [--d1b-max-calls N] [--d1b-max-input-tokens N] [--d1b-max-output-tokens N] [--d1b-timeout-ms N] [--d1b-cost-cap N] [--d1b-cost-currency CODE] [--d1b-require-cost-cap]\n  (--d1b-cost-cap implies a strict price check: without a usable price the run is refused)",
             build_id::BuildInfo::current().summary()
         );
         std::process::exit(0);
@@ -2664,6 +2664,14 @@ fn pid_alive(pid: u32) -> bool {
 
 #[tokio::main]
 async fn main() {
+    #[cfg(unix)]
+    if std::env::args().nth(1).as_deref() == Some("pi-import") {
+        if let Err(err) = session_store::pi_import::run().await {
+            eprintln!("[billion-context-proxy] Pi import: {err}");
+            std::process::exit(1);
+        }
+        return;
+    }
     #[cfg(unix)]
     if std::env::args().nth(1).as_deref() == Some("pi") {
         if let Err(err) = pi_server::run().await {
