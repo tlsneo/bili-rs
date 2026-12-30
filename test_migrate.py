@@ -2,6 +2,8 @@
 
 import hashlib
 import json
+import os
+import shutil
 import sqlite3
 import subprocess
 import sys
@@ -9,8 +11,57 @@ import tempfile
 import unittest
 from pathlib import Path
 
+import migrate
+
 
 class MigrationTest(unittest.TestCase):
+    def test_responses_tool_image(self):
+        image = "A" * 2048
+        digest = hashlib.sha256(image.encode()).hexdigest()
+        old = (
+            '[{"type":"input_text","text":"view"},{"type":"input_image","detail":"auto","image_url":"data:image/png;base64,{$media:'
+            + digest
+            + '}"}]'
+        )
+        msg = {
+            "role": "toolResult",
+            "toolCallId": "call|item",
+            "toolName": "read",
+            "timestamp": 1,
+            "content": [
+                {"type": "text", "text": "view"},
+                {"type": "image", "mimeType": "image/png", "data": image},
+            ],
+        }
+        node = (
+            shutil.which("node")
+            or Path(os.getenv("XDG_DATA_HOME", "~/.local/share")).expanduser()
+            / "pi-node/current/bin/node"
+        )
+        with (
+            tempfile.TemporaryDirectory() as root,
+            migrate.worker(
+                [node, migrate.REPO / "plugins/pi/migrate.mjs", migrate.pi_manager()]
+            ) as project,
+        ):
+            path = Path(root) / "session.jsonl"
+            entries = [
+                {"type": "session", "id": "native", "version": 3, "cwd": root},
+                {"type": "message", "id": "a", "parentId": None, "message": msg},
+            ]
+            path.write_text("\n".join(map(json.dumps, entries)))
+            ((_, record, wire),) = json.loads(project([str(path), "native"]))
+        keys = set(migrate.keys(record, wire))
+
+        def key(text):
+            return migrate.fingerprint("tool", "tool-result", text, "read", "call")
+
+        self.assertIn(key(old), keys)
+        self.assertNotIn(key(old.replace(digest, "0" * 64)), keys)
+        self.assertIn(
+            key("view\n(tool image omitted: model does not support images)"), keys
+        )
+
     def test_resume_and_refuse_changed_input(self):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)

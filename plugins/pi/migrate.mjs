@@ -1,5 +1,6 @@
 // Project the current branch exactly as Pi's context hook will see it. Opening
 // SessionManager can repair the source file, so use its pure projection instead.
+import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { createInterface } from "node:readline";
 import { pathToFileURL } from "node:url";
@@ -28,14 +29,24 @@ function project(path, session) {
         let wire = null;
         if (m.role === "assistant") wire = m.content[i].thinkingSignature;
         if (m.role === "toolResult" && record.unrecoverable_payload) {
-          // Non-vision providers saw Pi's placeholder, not the image bytes.
+          // Pi sends placeholders to non-vision models and a Responses array otherwise.
           const placeholder = "(tool image omitted: model does not support images)";
-          const text = [];
+          const plain = [], text = [], output = [];
           for (const block of m.content) {
-            if (block.type === "text") text.push(block.text);
-            else if (text.at(-1) !== placeholder) text.push(placeholder);
+            if (block.type === "text") {
+              plain.push(block.text);
+              text.push(block.text);
+            } else {
+              if (plain.at(-1) !== placeholder) plain.push(placeholder);
+              // Legacy splitMediaContent replaces large base64 payloads with their full digest.
+              const data = block.data.length < 2048 ? block.data :
+                `{$media:${createHash("sha256").update(block.data).digest("hex")}}`;
+              output.push({ type: "input_image", detail: "auto", image_url: `data:${block.mimeType};base64,${data}` });
+            }
           }
-          wire = text.join("\n");
+          const body = text.join("\n");
+          if (body.trim()) output.unshift({ type: "input_text", text: body });
+          wire = [plain.join("\n"), JSON.stringify(output)];
         }
         parts.push([raw, record, wire]);
       }

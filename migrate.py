@@ -156,13 +156,11 @@ def keys(record, wire):
             elif kind == "ToolResult":
                 text = value["content"]
                 yield fingerprint(role, "tool-result", text, value["name"], cid)
-                if wire or not text.strip():
+                for output in wire or ():
+                    yield fingerprint(role, "tool-result", output, value["name"], cid)
+                if not text.strip():
                     yield fingerprint(
-                        role,
-                        "tool-result",
-                        wire or "(no tool output)",
-                        value["name"],
-                        cid,
+                        role, "tool-result", "(no tool output)", value["name"], cid
                     )
 
 
