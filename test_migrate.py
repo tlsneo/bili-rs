@@ -313,6 +313,22 @@ class MigrationTest(unittest.TestCase):
                 return migrate.convert(db, "old", "native", path, project, True)
 
             original_data = convert()
+            # Inline retrieval returns a tool result without deactivating the TS fold.
+            for key, value in (
+                ("restoredInline", True),
+                ("retired", True),
+                ("runId", ""),
+            ):
+                db.execute(
+                    "UPDATE blocks SET payload_json=? WHERE block_id='b3'",
+                    (json.dumps(dict(block, **{key: value})),),
+                )
+                if key == "restoredInline":
+                    self.assertEqual(convert(), original_data)
+                else:
+                    with self.assertRaisesRegex(migrate.Skip, f"b3.*{key}"):
+                        convert()
+            db.rollback()
             # Two refs pointing to the same text are not a tool-result alias.
             engine = (
                 os.getenv("BILI_RS_BIN")

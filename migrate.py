@@ -607,28 +607,34 @@ def convert_blocks(rows, positions, messages, moved, by_raw, duplicates):
     recorded, owners = set(), {}
 
     def visit(bid, root):
+        if not isinstance(bid, str) or not re.fullmatch(r"b[1-9]\d*", bid):
+            raise Skip("压缩块编号无效")
         if bid in seen or bid not in rows:
-            raise Skip("压缩块缺失、重复或循环引用")
+            raise Skip(f"{bid} 压缩块缺失、重复或循环引用")
         seen.add(bid)
         active, tier, payload = rows[bid]
         b = payload if active else json.loads(payload)
-        if (
-            b["blockId"] != bid
-            or not re.fullmatch(r"b[1-9]\d*", bid)
-            or b["active"] != active
-            or bool(active) != root
-            or b["tier"] != tier
-            or tier not in (1, 2, 3)
-            or not b["summary"].strip()
-            or b.get("retired")
-            or b.get("restoredInline")
-            or not re.fullmatch(r"r[1-9]\d*", b["runId"])
+        if b.get("blockId") != bid:
+            raise Skip(f"{bid} 的 blockId 与旧库不一致")
+        if b.get("active") != active or bool(active) != root:
+            raise Skip(f"{bid} 的 active 与旧库或父子关系不一致")
+        if b.get("tier") != tier or tier not in (1, 2, 3):
+            raise Skip(f"{bid} 的 tier 无效或与旧库不一致")
+        if not isinstance(b.get("summary"), str) or not b["summary"].strip():
+            raise Skip(f"{bid} 的 summary 为空或格式无效")
+        if not isinstance(b.get("runId"), str) or not re.fullmatch(
+            r"r[1-9]\d*", b["runId"]
         ):
-            raise Skip("压缩块元数据异常")
+            raise Skip(f"{bid} 的 runId 无效")
+        # TS restoredInline marks a tool reply, not a Rust-style unfold.
+        if not isinstance(b.get("restoredInline", False), bool):
+            raise Skip(f"{bid} 的 restoredInline 格式无效")
+        if b.get("retired"):
+            raise Skip(f"{bid} 已隐藏（retired），不能作为可见摘要导入")
         for field in ("directMessageIds", "effectiveMessageIds", "directBlockIds"):
             ids = b[field]
             if not isinstance(ids, list) or len(set(ids)) != len(ids):
-                raise Skip("压缩块覆盖关系异常")
+                raise Skip(f"{bid} 的 {field} 格式无效或重复")
         covered = set(b["directMessageIds"])
         for child in b["directBlockIds"]:
             nested = visit(child, False)
