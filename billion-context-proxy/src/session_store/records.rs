@@ -26,7 +26,8 @@ fn put(change: &mut Change, kind: u8, seq: u64, value: &impl Serialize) -> Resul
 
 // Page keys are first ordinals, not page numbers. A delta always starts a new
 // page, even if the previous one wasn't full. Old single-row JSON stays valid.
-const PAGE_ROWS: usize = 128;
+// On Pi histories, 192 compressed refs fit a 4 KiB leaf with little slack.
+const PAGE_ROWS: usize = 192;
 
 fn put_page(change: &mut Change, kind: u8, start: u64, rows: &[impl Serialize]) -> Result<()> {
     if let [row] = rows {

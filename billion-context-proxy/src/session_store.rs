@@ -6065,10 +6065,10 @@ mod tests {
 
         let store = Store::with_dir(dir.clone()).await;
         messages[32] = Message::text("changed", Role::User, "replacement");
-        messages.truncate(150);
-        store.prepare("s", 200_000, &messages, 300, None).await;
+        messages.truncate(220);
+        store.prepare("s", 200_000, &messages, 440, None).await;
         messages.push(Message::text("next", Role::User, "continue"));
-        store.prepare("s", 200_000, &messages, 302, None).await;
+        store.prepare("s", 200_000, &messages, 442, None).await;
         drop(store);
 
         let store = Store::with_dir(dir.clone()).await;
@@ -6076,8 +6076,8 @@ mod tests {
         let entry = guard.as_ref().unwrap();
         assert_eq!(entry.last_messages, messages);
         let refs = &entry.session.state().refs;
-        assert_eq!(refs.ref_of(&messages[149].id).unwrap().index(), 150);
-        assert_eq!(refs.ref_of(&messages[150].id).unwrap().index(), 272);
+        assert_eq!(refs.ref_of(&messages[219].id).unwrap().index(), 220);
+        assert_eq!(refs.ref_of(&messages[220].id).unwrap().index(), 272);
         drop(guard);
         drop(store);
         fs::remove_dir_all(dir).unwrap();
