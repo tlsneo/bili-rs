@@ -38,9 +38,17 @@ fn put_page(change: &mut Change, kind: u8, start: u64, rows: &[impl Serialize]) 
     Ok(())
 }
 
-fn decode_page<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Result<Vec<T>> {
+// Original records and Pi replay views were plain JSON, never Zstd frames.
+pub(super) fn unpack(bytes: &[u8]) -> Result<Option<Vec<u8>>> {
     if bytes.starts_with(&zstd::zstd_safe::MAGICNUMBER.to_le_bytes()) {
-        let json = zstd::decode_all(bytes).map_err(err)?;
+        zstd::decode_all(bytes).map(Some).map_err(err)
+    } else {
+        Ok(None)
+    }
+}
+
+fn decode_page<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Result<Vec<T>> {
+    if let Some(json) = unpack(bytes)? {
         serde_json::from_slice(&json).map_err(err)
     } else {
         Ok(vec![serde_json::from_slice(bytes).map_err(err)?])

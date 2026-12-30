@@ -131,10 +131,10 @@ impl Store {
             let db = self.db.clone().unwrap();
             let key = key.clone();
             return tokio::task::spawn_blocking(move || {
-                Ok(db
-                    .read(&key, records::PI_VIEW, 0, 0)?
-                    .pop()
-                    .map(|(_, bytes)| bytes))
+                let Some((_, bytes)) = db.read(&key, records::PI_VIEW, 0, 0)?.pop() else {
+                    return Ok(None);
+                };
+                Ok(Some(records::unpack(&bytes)?.unwrap_or(bytes)))
             })
             .await
             .map_err(|e| e.to_string())?;
@@ -181,11 +181,12 @@ impl Store {
         // not a copy of every active window in the operation ledger.
         op.result = entry.requests.to_string().into_bytes();
         entry.history.pending.op = Some(op);
+        let replay = zstd::bulk::compress(&bytes, 1).unwrap_or_else(|_| bytes.clone());
         entry
             .history
             .pending
             .records
-            .push((records::PI_VIEW, 0, bytes.clone()));
+            .push((records::PI_VIEW, 0, replay));
         self.persist(key, guard).await?;
         Ok(Some(bytes))
     }
