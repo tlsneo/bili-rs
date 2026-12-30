@@ -166,9 +166,8 @@ impl Store {
             guard = self.with_messages(key, guard).await?;
             self.project_delta(key, guard.as_mut().unwrap(), messages)
         } else {
-            self.initialize(&mut guard, turn.context_limit);
+            self.initialize(&mut guard, turn.context_limit, "pi");
             let entry = guard.as_mut().unwrap();
-            entry.protocol = "pi".into();
             entry.history.source = ViewSource::Cursor;
             let input = entry.reconcile_history(messages);
             let raw = matches!(input, std::borrow::Cow::Owned(_))
@@ -199,7 +198,7 @@ mod tests {
     #[tokio::test]
     async fn footer_keeps_totals_when_a_block_is_unfolded() {
         let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
-        let store = Store::with_dir(dir.clone()).await;
+        let mut store = Store::with_dir(dir.clone()).await;
         let turn = Turn {
             conversation_id: "s".into(),
             operation_id: "first".into(),
@@ -221,6 +220,15 @@ mod tests {
         let folded = store.pi_footer("s").await.unwrap();
         assert_eq!(folded.tiers, [1, 0, 0]);
         assert!(folded.tokens > 0);
+        for restart in [false, true] {
+            if restart {
+                drop(store);
+                store = Store::with_dir(dir.clone()).await;
+            }
+            let guard = store.lock_session("s").await.unwrap();
+            let state = guard.as_ref().unwrap().session.state();
+            assert!(state.content_index.is_empty(), "Pi uses stable message ids");
+        }
         store
             .tool("s", 200_000, "decompress", &json!({"blockId":"b1"}))
             .await;

@@ -454,20 +454,22 @@ impl Store {
                 entry.history.rows.push(row);
             }
         }
-        let covered: HashSet<_> = state
-            .blocks
-            .iter()
-            .filter(|b| b.active)
-            .flat_map(|b| b.effective.iter().map(MessageId::base))
-            .collect();
-        for row in &entry.history.rows {
-            if covered.contains(row.message.id.base()) {
-                state
-                    .content_index
-                    .insert(row.fingerprint, row.message.id.clone());
+        if entry.protocol != "pi" && state.active_blocks().next().is_some() {
+            let covered: HashSet<_> = state
+                .blocks
+                .iter()
+                .filter(|b| b.active)
+                .flat_map(|b| b.effective.iter().map(MessageId::base))
+                .collect();
+            for row in &entry.history.rows {
+                if covered.contains(row.message.id.base()) {
+                    state
+                        .content_index
+                        .insert(row.fingerprint, row.message.id.clone());
+                }
             }
         }
-        entry.session = self.new_session(entry.context_limit);
+        entry.session = self.new_session(entry.context_limit, &entry.protocol);
         *entry.session.state_mut() = state;
         entry.index_visible();
         if entry.fold_journal.iter().any(|j| j.phase != "end") {

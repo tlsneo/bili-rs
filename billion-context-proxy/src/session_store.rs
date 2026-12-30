@@ -718,7 +718,7 @@ impl Store {
         }
     }
 
-    fn new_session(&self, context_limit: u32) -> Session {
+    fn new_session(&self, context_limit: u32, protocol: &str) -> Session {
         let mut config = Config::new(context_limit);
         if let Some(step) = self.nudge_growth_tokens {
             // Match the reference: pin both bounds so the step is independent of window size.
@@ -728,7 +728,8 @@ impl Store {
         Session::new(config)
             .with_estimator(FnEstimator(crate::prune::estimate_tokens))
             .with_view_mode(billion_context::ViewMode::Send)
-            .with_reconcile(true)
+            // Pi owns stable ids even across full resyncs. Only wire clients need content matching.
+            .with_reconcile(protocol != "pi")
     }
 
     pub(crate) fn artifact_ids_in_text(text: &str) -> Vec<String> {
@@ -922,21 +923,11 @@ impl Store {
         Ok(())
     }
 
-    async fn begin(
-        &self,
-        key: &str,
-        context_limit: u32,
-    ) -> Result<OwnedMutexGuard<Option<Entry>>, String> {
-        let mut guard = self.lock_entry(key).await?;
-        self.initialize(&mut guard, context_limit);
-        Ok(guard)
-    }
-
-    fn initialize(&self, guard: &mut Option<Entry>, context_limit: u32) {
+    fn initialize(&self, guard: &mut Option<Entry>, context_limit: u32, protocol: &str) {
         let entry = guard.get_or_insert_with(|| Entry {
             version: 0,
             history: records::History::default(),
-            session: self.new_session(context_limit),
+            session: self.new_session(context_limit, protocol),
             context_limit,
             tokens: 0,
             ranges: Vec::new(),
@@ -980,11 +971,14 @@ impl Store {
             speculation_last_requests: None,
             summary_budget: SummaryBudgetUsage::default(),
         });
+        if !protocol.is_empty() && entry.protocol != protocol {
+            entry.protocol = protocol.to_owned();
+        }
         if entry.context_limit != context_limit {
             // A resumed conversation can arrive with a different model window;
             // rebuild rather than run the old window's thresholds forever.
             entry.history.reset = true;
-            entry.session = self.new_session(context_limit);
+            entry.session = self.new_session(context_limit, &entry.protocol);
             entry.context_limit = context_limit;
             entry.tokens = 0;
             entry.ranges.clear();
@@ -1035,7 +1029,7 @@ impl Store {
         {
             return T::default();
         }
-        self.initialize(&mut guard, limit);
+        self.initialize(&mut guard, limit, "");
         let result = f(guard.as_mut().unwrap());
         if let Err(e) = self.persist(key, guard).await {
             eprintln!("session commit failed: {e}");
@@ -1162,17 +1156,15 @@ impl Store {
         route: Route,
         force_prune: bool,
     ) -> Result<Prepared, String> {
-        let mut guard = self.begin(key, context_limit).await?;
+        let mut guard = self.lock_entry(key).await?;
+        self.initialize(&mut guard, context_limit, route.protocol);
         let entry = guard.as_mut().unwrap();
         let Route {
             model,
-            protocol,
             upstream,
             policy,
+            ..
         } = route;
-        if !protocol.is_empty() {
-            entry.protocol = protocol.to_owned();
-        }
         if !upstream.is_empty() {
             entry.upstream = upstream;
         }
@@ -2050,7 +2042,7 @@ impl Store {
             args
         };
         if guard.is_none() {
-            self.initialize(&mut guard, context_limit);
+            self.initialize(&mut guard, context_limit, "");
         }
         let entry = guard.as_mut().unwrap();
         let reset_tail = if matches!(name, "acp_reset_window" | "reset_window") {
@@ -2412,7 +2404,7 @@ impl Store {
                     )];
                     messages.extend(reset_tail);
                     let token_count = estimate_messages_tokens(&messages) as u32;
-                    let mut fresh = self.new_session(entry.context_limit);
+                    let mut fresh = self.new_session(entry.context_limit, &entry.protocol);
                     fresh.process_turn(TurnInput {
                         messages: &messages,
                         token_count,
@@ -4499,7 +4491,7 @@ mod tests {
         ] {
             let store = Store::new().with_compress_settings(&settings);
             for window in [128_000, 2_000_000] {
-                let turn = store.new_session(window).process_turn(TurnInput {
+                let turn = store.new_session(window, "").process_turn(TurnInput {
                     messages: &[Message::text("first", Role::User, "hello")],
                     token_count: 2,
                     render: RenderStrategy::None,

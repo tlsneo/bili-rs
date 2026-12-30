@@ -344,10 +344,14 @@ impl Session {
 
     /// Rebuild the fold-time tool pairing and identity indexes without advancing a turn.
     pub fn restore_view(&mut self, messages: &[Message]) {
-        self.last_view = messages
-            .iter()
-            .map(|m| (m.id.clone(), m.fingerprint()))
-            .collect();
+        if self.reconcile {
+            self.last_view = messages
+                .iter()
+                .map(|m| (m.id.clone(), m.fingerprint()))
+                .collect();
+        } else {
+            self.last_view.clear();
+        }
         self.last_shapes = messages
             .iter()
             .map(|m| (m.id.clone(), Shape::of(m)))
