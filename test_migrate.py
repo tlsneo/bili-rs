@@ -165,14 +165,15 @@ class MigrationTest(unittest.TestCase):
         db.executescript("""
             PRAGMA journal_mode=WAL;
             PRAGMA user_version=12;
-            CREATE TABLE sessions(session_id,namespace,updated_at,next_block_id,next_run_id,stats_json,kstate_json);
+            CREATE TABLE sessions(session_id,namespace,updated_at,next_block_id,next_run_id,stats_json,kstate_json,tail_json);
+            CREATE TABLE state_fields(session_id,field,value_json);
             CREATE TABLE conversations(namespace,conversation_id,session_id);
             CREATE TABLE messages(session_id,seq,msg_id,ref,ref_num,content_hash,retired_at);
             CREATE TABLE refs(session_id,raw_id,ref,ref_num);
             CREATE TABLE dead_refs(session_id,ref_num);
             CREATE TABLE content(hash,bytes);
             CREATE TABLE blocks(session_id,ord,block_id,active,tier,payload_json);
-            INSERT INTO sessions VALUES('old','pi',10,4,4,'{"requests":8}','{}');
+            INSERT INTO sessions VALUES('old','pi',10,4,4,'{"requests":8}','{}','{}');
             INSERT INTO conversations VALUES('pi','native','old');
             INSERT INTO refs VALUES('old','gone','m00002',2);
             INSERT INTO dead_refs VALUES('old',2);
@@ -249,7 +250,37 @@ class MigrationTest(unittest.TestCase):
             return result.stdout
 
         self.assertIn("T3 1", run("--dry-run"))
-        db.execute("INSERT INTO sessions VALUES('other','pi',10,1,1,'{}','{}')")
+        # The first text was journalled last but appears first on the Pi branch.
+        db.execute("UPDATE messages SET seq=7 WHERE seq=1")
+        db.execute(
+            "UPDATE sessions SET tail_json=?",
+            ('{"tailSeqs":[7,3,4],"tailFolded":false}',),
+        )
+        db.execute(
+            "INSERT INTO state_fields VALUES('old','lastPassIds',?)",
+            ('["1","h_0123456789abcdef","4"]',),
+        )
+        with self.projector() as project:
+            self.assertEqual(
+                migrate.convert(db, "old", "native", path, project)["refs"],
+                [0, None, 1, 2],
+            )
+            db.execute(
+                "UPDATE state_fields SET value_json=?",
+                ('["4","h_0123456789abcdef","1"]',),
+            )
+            with self.assertRaisesRegex(migrate.Skip, "顺序"):
+                migrate.convert(db, "old", "native", path, project)
+            db.execute("DELETE FROM state_fields")
+            db.execute(
+                "UPDATE sessions SET tail_json=?",
+                ('{"tailSeqs":[7,3,4],"tailFolded":true}',),
+            )
+            with self.assertRaisesRegex(migrate.Skip, "顺序"):
+                migrate.convert(db, "old", "native", path, project)
+        db.execute("UPDATE messages SET seq=1 WHERE seq=7")
+        db.execute("UPDATE sessions SET tail_json='{}'")
+        db.execute("INSERT INTO sessions VALUES('other','pi',10,1,1,'{}','{}','{}')")
         db.commit()
         self.assertIn("活跃块：1/1", run("--dry-run", "--session", "native"))
         run("--session", "native", "unknown", code=1)

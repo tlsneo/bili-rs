@@ -253,8 +253,48 @@ def tool_pairs(parts):
     return pairs
 
 
+def order_candidates(db, sid, state, by_seq, candidates):
+    # seq is first ingestion. An unfolded tail and the kernel's last input
+    # independently record logical order, including late inserts.
+    tail = json.loads(
+        db.execute(
+            "SELECT tail_json FROM sessions WHERE session_id=?", (sid,)
+        ).fetchone()[0]
+    )
+    seqs = tail.get("tailSeqs") if tail.get("tailFolded") is False else None
+    last = state.get("lastPassIds")
+    if (
+        not last
+        and db.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='state_fields'"
+        ).fetchone()
+    ):
+        row = db.execute(
+            "SELECT value_json FROM state_fields WHERE session_id=? AND field='lastPassIds'",
+            (sid,),
+        ).fetchone()
+        if row:
+            last = json.loads(row[0])
+    tail_ids = []
+    if isinstance(seqs, list) and all(type(i) is int for i in seqs):
+        tail_ids = [by_seq[i] for i in seqs if i in by_seq]
+    order = None
+    source = "入库顺序"
+    for label, ids in (("tailSeqs", tail_ids), ("lastPassIds", last)):
+        if not isinstance(ids, list):
+            continue
+        current = [raw for raw in ids if raw in candidates]
+        if len(current) != len(candidates) or len(set(current)) != len(candidates):
+            continue
+        if order is not None and order != current:
+            raise Skip("旧库 tailSeqs 与 lastPassIds 的消息顺序不一致")
+        order, source = current, label
+    if order is not None:
+        candidates = {raw: candidates[raw] for raw in order}
+    return candidates, source
+
+
 def match_order(candidates, parts, independent):
-    # SQLite seq records first ingestion, not necessarily the Pi branch order.
     # Only complete, independently verified tool pairs can leave this sequence.
     matched, conflicts = {}, defaultdict(list)
     previous = -1
@@ -288,7 +328,8 @@ def match_order(candidates, parts, independent):
     return matched, conflicts
 
 
-def map_refs(db, sid, parts, diagnose=False, aligned=False):
+def map_refs(db, sid, parts, diagnose=False, state=None):
+    aligned = state is not None and state.get("refLedgerAligned") is True
     ledger, by_raw, blocked = {}, {}, set()
     for raw, ref, n in db.execute(
         "SELECT raw_id, ref, ref_num FROM refs WHERE session_id=?", (sid,)
@@ -334,10 +375,10 @@ def map_refs(db, sid, parts, diagnose=False, aligned=False):
     pairs = tool_pairs(parts)
     paired = defaultdict(dict)
     tool_bodies = None
-    candidates, assigned = {}, set()
-    for raw, ref, n, digest, body in db.execute(
+    candidates, assigned, by_seq = {}, set(), {}
+    for seq, raw, ref, n, digest, body in db.execute(
         """
-        SELECT m.msg_id, m.ref, m.ref_num, m.content_hash, c.bytes FROM messages m
+        SELECT m.seq, m.msg_id, m.ref, m.ref_num, m.content_hash, c.bytes FROM messages m
         LEFT JOIN content c ON c.hash=m.content_hash
         WHERE m.session_id=? AND m.retired_at IS NULL AND m.ref IS NOT NULL
         ORDER BY m.seq
@@ -420,6 +461,7 @@ def map_refs(db, sid, parts, diagnose=False, aligned=False):
                 issues["同一工具消息被重复引用"].append(ref)
             paired[cid][pos] = raw
         candidates[raw] = (ref, options)
+        by_seq[seq] = raw
         if n is not None:
             assigned.add(n)
             if n not in ledger:
@@ -436,6 +478,8 @@ def map_refs(db, sid, parts, diagnose=False, aligned=False):
         elif cid not in (full, full.split("|", 1)[0]):
             raw = next(iter(found.values()))
             issues["改写 ID 的工具配对不完整"].append(candidates[raw][0])
+    if state is not None:
+        candidates, source_name = order_candidates(db, sid, state, by_seq, candidates)
     matched, order_issues = match_order(candidates, parts, set())
     if matched is None and independent:
         matched, order_issues = match_order(candidates, parts, independent)
@@ -445,6 +489,8 @@ def map_refs(db, sid, parts, diagnose=False, aligned=False):
             f"{reason} {len(items)} 条，首个 {items[0]}"
             for reason, items in issues.items()
         )
+        if diagnose and order_issues and state is not None:
+            summary += f"（顺序来源：{source_name}）"
         raise Skip(f"Pi 消息内容或顺序不匹配：{summary}")
     if recovered:
         ids = set(recovered.values())
@@ -574,9 +620,7 @@ def convert(db, sid, target, path, project, diagnose=False):
         (sid,),
     ).fetchone()
     state = json.loads(state)
-    refs, positions, moved, by_raw = map_refs(
-        db, sid, parts, diagnose, aligned=state.get("refLedgerAligned") is True
-    )
+    refs, positions, moved, by_raw = map_refs(db, sid, parts, diagnose, state)
     messages = [part[1] for part in parts]
     blocks = convert_blocks(db, sid, positions, messages, moved, by_raw)
     usage = json.loads(stats)
