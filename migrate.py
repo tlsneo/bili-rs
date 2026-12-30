@@ -218,11 +218,13 @@ def tool_mismatch(msg, results):
     return "同调用工具结果正文不符"
 
 
-def map_refs(db, sid, parts, diagnose=False):
-    ledger, blocked = {}, set()
+def map_refs(db, sid, parts, diagnose=False, aligned=False):
+    ledger, by_raw, blocked = {}, {}, set()
     for raw, ref, n in db.execute(
         "SELECT raw_id, ref, ref_num FROM refs WHERE session_id=?", (sid,)
     ):
+        if raw in by_raw or raw in blocked:
+            raise Skip("引用账本中消息 ID 重复")
         if ref == "BLOCKED" and n is None:
             blocked.add(raw)
             continue
@@ -234,6 +236,7 @@ def map_refs(db, sid, parts, diagnose=False):
         ):
             raise Skip("引用账本冲突")
         ledger[n] = raw
+        by_raw[raw] = n
     dead = {
         n
         for (n,) in db.execute(
@@ -243,8 +246,7 @@ def map_refs(db, sid, parts, diagnose=False):
     if not dead.issubset(ledger):
         raise Skip("失效引用不在账本中")
     refs = [None] * max(ledger, default=0)
-    claimed = blocked.union(ledger.values())
-    recovered = {}
+    moved, recovered = defaultdict(set), {}
     positions = defaultdict(list)
     results, issues = defaultdict(list), defaultdict(list)
     pinned = {}
@@ -279,15 +281,22 @@ def map_refs(db, sid, parts, diagnose=False):
         elif type(n) is not int or not 1 <= n <= 9_999_999 or ref != f"m{n:05d}":
             raise Skip("消息引用与账本不一致：编号格式无效")
         else:
+            # restampRefsToLedger changes refs.byRaw, never the frozen messages.ref.
+            if aligned and raw in by_raw and by_raw[raw] != n:
+                moved[ref].add(raw)
+                n = by_raw[raw]
+                ref = f"m{n:05d}"
             conflict = None
-            if n in dead:
+            if raw in blocked:
+                conflict = "消息已受保护"
+            elif n in dead:
                 conflict = "编号已失效"
             elif n <= len(refs) and refs[n - 1] is not None:
                 conflict = "编号重复"
             elif n in ledger and ledger[n] != raw:
                 conflict = "编号已指向其他消息"
-            elif n not in ledger and raw in claimed:
-                conflict = "消息另有编号或受保护"
+            elif n not in ledger and raw in by_raw:
+                conflict = "消息另有编号，缺少旧版重编标记"
             if conflict:
                 detail = f"：{ref}，{conflict}" if diagnose else ""
                 raise Skip("消息引用与账本不一致" + detail)
@@ -321,6 +330,7 @@ def map_refs(db, sid, parts, diagnose=False):
             if n not in ledger:
                 # Legacy pruning can drop a binding while the live row still carries it.
                 recovered[n] = raw
+                by_raw[raw] = n
                 if n > len(refs):
                     refs.extend([None] * (n - len(refs)))
             refs[n - 1] = previous
@@ -334,6 +344,8 @@ def map_refs(db, sid, parts, diagnose=False):
     if recovered:
         ids = set(recovered.values())
         names = {f"m{n:05d}" for n in recovered}
+        if not names.isdisjoint(moved):
+            raise Skip("待补引用与重编前的编号冲突")
         for raw, ref, n in db.execute(
             "SELECT msg_id, ref, ref_num FROM messages WHERE session_id=? AND (retired_at IS NOT NULL OR ref IS NULL)",
             (sid,),
@@ -345,10 +357,10 @@ def map_refs(db, sid, parts, diagnose=False):
         end = options[bisect_left(options, end) - 1]
         if matched[raw] != end:
             raise Skip("重复消息无法唯一定位")
-    return refs, matched
+    return refs, matched, moved, by_raw
 
 
-def convert_blocks(db, sid, positions, messages):
+def convert_blocks(db, sid, positions, messages, moved, by_raw):
     rows = {
         bid: (active, tier, payload)
         for bid, active, tier, payload in db.execute(
@@ -400,6 +412,12 @@ def convert_blocks(db, sid, positions, messages):
             for k in b["effectiveMessageIds"]
             if k in covered
         ]
+        # Old and new numbers can overlap. Use the covered frontier, never restamp twice.
+        span = [b["startRef"], b["endRef"]]
+        for i, edge in enumerate((min, max)):
+            if span[i] in moved and not covered.isdisjoint(moved[span[i]]):
+                n = edge(by_raw[k] for k in covered if k in by_raw)
+                span[i] = f"m{n:05d}"
         # Rust's SyncBlocks needs an original anchor even for a pure T2/T3 merge.
         blocks.append(
             {
@@ -418,7 +436,7 @@ def convert_blocks(db, sid, positions, messages):
                 "active": root,
                 "expanded": False,
                 "restored_inline": False,
-                "span": [b["startRef"], b["endRef"]],
+                "span": span,
                 "compress_call_id": b.get("compressCallId"),
             }
         )
@@ -445,9 +463,6 @@ def convert(db, sid, target, path, project, diagnose=False):
         or before.st_mtime_ns != after.st_mtime_ns
     ):
         raise Skip("Pi 文件变化、格式不支持或当前分支为空")
-    refs, positions = map_refs(db, sid, parts, diagnose)
-    messages = [part[1] for part in parts]
-    blocks = convert_blocks(db, sid, positions, messages)
     last, block, run, stats, state = db.execute(
         """
         SELECT updated_at, next_block_id, next_run_id, stats_json, kstate_json
@@ -455,8 +470,14 @@ def convert(db, sid, target, path, project, diagnose=False):
     """,
         (sid,),
     ).fetchone()
+    state = json.loads(state)
+    refs, positions, moved, by_raw = map_refs(
+        db, sid, parts, diagnose, aligned=state.get("refLedgerAligned") is True
+    )
+    messages = [part[1] for part in parts]
+    blocks = convert_blocks(db, sid, positions, messages, moved, by_raw)
     usage = json.loads(stats)
-    kernel = json.loads(state).get("stats", {})
+    kernel = state.get("stats", {})
     return {
         "session": target,
         "messages": messages,

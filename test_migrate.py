@@ -15,6 +15,16 @@ import migrate
 
 
 class MigrationTest(unittest.TestCase):
+    def projector(self):
+        node = (
+            shutil.which("node")
+            or Path(os.getenv("XDG_DATA_HOME", "~/.local/share")).expanduser()
+            / "pi-node/current/bin/node"
+        )
+        return migrate.worker(
+            [node, migrate.REPO / "plugins/pi/migrate.mjs", migrate.pi_manager()]
+        )
+
     def test_responses_tool_image(self):
         image = "A" * 2048
         digest = hashlib.sha256(image.encode()).hexdigest()
@@ -33,17 +43,7 @@ class MigrationTest(unittest.TestCase):
                 {"type": "image", "mimeType": "image/png", "data": image},
             ],
         }
-        node = (
-            shutil.which("node")
-            or Path(os.getenv("XDG_DATA_HOME", "~/.local/share")).expanduser()
-            / "pi-node/current/bin/node"
-        )
-        with (
-            tempfile.TemporaryDirectory() as root,
-            migrate.worker(
-                [node, migrate.REPO / "plugins/pi/migrate.mjs", migrate.pi_manager()]
-            ) as project,
-        ):
+        with tempfile.TemporaryDirectory() as root, self.projector() as project:
             path = Path(root) / "session.jsonl"
             entries = [
                 {"type": "session", "id": "native", "version": 3, "cwd": root},
@@ -197,7 +197,16 @@ class MigrationTest(unittest.TestCase):
         db.execute("INSERT INTO refs VALUES('old','1','m00005',5)")
         db.commit()
         self.assertIn("账本", run("--dry-run", code=2))
-        db.execute("DELETE FROM refs WHERE ref_num=5")
+        db.execute("UPDATE sessions SET kstate_json=?", ('{"refLedgerAligned":true}',))
+        db.execute("INSERT INTO refs VALUES('old','h_0123456789abcdef','m00006',6)")
+        db.commit()
+        self.assertIn("T3 1", run("--dry-run", "--session", "native"))
+        with migrate.source(source) as old_db, self.projector() as project:
+            data = migrate.convert(old_db, "old", "native", path, project)
+            self.assertEqual(data["refs"], [None, None, None, 2, 0, 1])
+            self.assertEqual(data["blocks"][0]["span"], ["m00006", "m00006"])
+            self.assertEqual(data["blocks"][1]["span"], ["b1", "b1"])
+        db.execute("DELETE FROM refs WHERE ref_num IN (5,6)")
         db.execute("INSERT INTO messages VALUES('old',5,'other','m00003',3,'old',9)")
         db.commit()
         self.assertIn("账本", run("--dry-run", code=2))
