@@ -409,10 +409,10 @@ impl Store {
                 return Err("missing message page".into());
             }
             entry.history.message_pages.push(index as usize);
-            entry
-                .history
-                .rows
-                .extend(decode_page::<MessageRecord>(&bytes)?);
+            // Match live appends: growing by whole pages nearly doubles capacity at 100k.
+            for row in decode_page(&bytes)? {
+                entry.history.rows.push(row);
+            }
         }
         let covered: HashSet<_> = state
             .blocks
