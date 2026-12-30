@@ -1,0 +1,125 @@
+"""Offline smoke test: python3 test_migrate.py (requires Pi, Node and the built proxy)."""
+
+import hashlib
+import json
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+
+class MigrationTest(unittest.TestCase):
+    def test_resume_and_refuse_changed_input(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        root = Path(temp.name)
+        target = root / "import"
+        source = root / "index.db"
+        db = sqlite3.connect(source)
+        self.addCleanup(db.close)
+        db.executescript("""
+            PRAGMA journal_mode=WAL;
+            PRAGMA user_version=12;
+            CREATE TABLE sessions(session_id,namespace,updated_at,next_block_id,next_run_id,stats_json,kstate_json);
+            CREATE TABLE conversations(namespace,conversation_id,session_id);
+            CREATE TABLE messages(session_id,seq,msg_id,ref,ref_num,content_hash,retired_at);
+            CREATE TABLE refs(session_id,raw_id,ref,ref_num);
+            CREATE TABLE dead_refs(session_id,ref_num);
+            CREATE TABLE content(hash,bytes);
+            CREATE TABLE blocks(session_id,ord,block_id,active,tier,payload_json);
+            INSERT INTO sessions VALUES('old','pi',10,4,4,'{"requests":8}','{}');
+            INSERT INTO conversations VALUES('pi','native','old');
+            INSERT INTO refs VALUES('old','gone','m00002',2);
+            INSERT INTO dead_refs VALUES('old',2);
+        """)
+        entries = [{"type": "session", "id": "native", "version": 3, "cwd": str(root)}]
+        parent = None
+        for n, text in [(1, "begin"), (3, "保留原文"), (4, "continue")]:
+            raw = "h_0123456789abcdef" if n == 3 else str(n)
+            ref = f"m{n:05d}"
+            body = json.dumps(
+                {"id": raw, "role": "user", "contentType": "text", "text": text}
+            ).encode()
+            digest = hashlib.sha256(body).hexdigest()
+            db.execute("INSERT INTO content VALUES(?,?)", (digest, body))
+            db.execute("INSERT INTO refs VALUES('old',?,?,?)", (raw, ref, n))
+            db.execute(
+                "INSERT INTO messages VALUES('old',?,?,?,?,?,NULL)",
+                (n, raw, ref, n, digest),
+            )
+            message = {"role": "user", "content": text, "timestamp": n}
+            entries.append(
+                {
+                    "type": "message",
+                    "id": str(n),
+                    "parentId": parent,
+                    "message": message,
+                }
+            )
+            parent = str(n)
+        for tier in range(1, 4):
+            start = "m00003" if tier == 1 else f"b{tier - 1}"
+            ids = ["h_0123456789abcdef"]
+            block = {
+                "blockId": f"b{tier}",
+                "runId": f"r{tier}",
+                "tier": tier,
+                "active": tier == 3,
+                "summary": f"保留摘要 {tier}",
+                "generation": "young",
+                "survivedCount": 0,
+                "compressedTokens": 30,
+                "createdAt": 1,
+                "startRef": start,
+                "endRef": start,
+                "effectiveMessageIds": ids,
+                "directMessageIds": ids if tier == 1 else [],
+                "directBlockIds": [] if tier == 1 else [start],
+            }
+            db.execute(
+                "INSERT INTO blocks VALUES('old',?,?,?,?,?)",
+                (tier, block["blockId"], block["active"], tier, json.dumps(block)),
+            )
+        db.commit()  # Keep the WAL open: ignoring it would miss the entire fixture.
+        path = root / "session.jsonl"
+        original = "\n".join(map(json.dumps, entries))
+        path.write_text(original)
+
+        def run(*args, code=0):
+            cmd = [
+                sys.executable,
+                Path(__file__).with_name("migrate.py"),
+                "--db",
+                source,
+                "--pi-dir",
+                root,
+                "--output",
+                target,
+                *args,
+            ]
+            result = subprocess.run(
+                cmd, check=False, capture_output=True, text=True, timeout=30
+            )
+            self.assertEqual(result.returncode, code, result.stdout + result.stderr)
+            return result.stdout
+
+        self.assertIn("T3 1", run("--dry-run"))
+        self.assertFalse(target.exists())
+        self.assertIn("已写入并回读：1", run())
+        self.assertTrue((target / "pi/sessions.redb").is_file())
+        self.assertIn("已存在且复核一致：1", run())
+        self.assertEqual(path.read_text(), original)
+        path.write_text(original.replace('"timestamp": 3', '"timestamp": 8'))
+        self.assertIn("不覆盖", run(code=2))
+        path.write_text(original.replace('"id": "4"', '"id": "3"'))
+        self.assertIn("跳过会话：1", run("--dry-run", code=2))
+        path.write_text(original)
+        db.execute("DELETE FROM blocks WHERE block_id='b1'")
+        db.commit()
+        self.assertIn("压缩块缺失", run("--dry-run", code=2))
+
+
+if __name__ == "__main__":
+    unittest.main()

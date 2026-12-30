@@ -1,0 +1,524 @@
+"""离线迁移原版 billion-context 的 Pi 会话（SQLite schema 12 → 独立 redb）。"""
+
+import argparse
+import hashlib
+import json
+import os
+import re
+import shutil
+import sqlite3
+import subprocess
+import sys
+from bisect import bisect_left, bisect_right
+from collections import Counter, defaultdict
+from contextlib import contextmanager
+from pathlib import Path
+
+REPO = Path(__file__).resolve().parent
+
+
+class Skip(Exception):
+    """A session which cannot be imported without guessing."""
+
+
+@contextmanager
+def source(path):
+    path = path.expanduser().resolve(strict=True)
+    wal, journal = (Path(str(path) + suffix) for suffix in ("-wal", "-journal"))
+    # A closed WAL database may not open read-only on macOS without -shm.
+    # Never ignore an existing WAL, even when the main file looks complete.
+    before = path.stat()
+    standalone = not wal.exists() and not journal.exists()
+    uri = path.as_uri() + "?mode=ro" + ("&immutable=1" if standalone else "")
+    db = sqlite3.connect(uri, uri=True)
+    try:
+        db.execute("PRAGMA query_only = ON")
+        db.execute("PRAGMA trusted_schema = OFF")
+        db.execute("BEGIN")
+        version = db.execute("PRAGMA user_version").fetchone()[0]
+        if version != 12:
+            raise ValueError(f"旧库版本为 {version}，目前仅支持 SQLite schema 12")
+        tables = {
+            row[0]
+            for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")
+        }
+        # egress_usage also exists on legacy sessions; use their stats_json.
+        for table in (
+            "egress_state",
+            "egress_flow",
+            "egress_block_state",
+            "egress_block_flow",
+        ):
+            if (
+                table in tables
+                and db.execute(f"SELECT 1 FROM {table} LIMIT 1").fetchone()
+            ):
+                raise ValueError(
+                    "检测到 egress 数据，不能按旧版 messages/blocks 结构迁移"
+                )
+        yield db
+        after = path.stat()
+        if standalone and (
+            wal.exists()
+            or journal.exists()
+            or not os.path.samestat(before, after)
+            or before.st_mtime_ns != after.st_mtime_ns
+        ):
+            raise ValueError("运行期间旧库发生变化，请退出旧版服务，换空目录重试")
+    finally:
+        db.close()
+
+
+def pi_files(root):
+    files = defaultdict(list)
+    invalid = 0
+    if not root.is_dir():
+        raise ValueError(f"找不到 Pi 会话目录：{root}")
+    for path in root.rglob("*.jsonl"):
+        try:
+            with path.open("rb") as stream:
+                header = json.loads(stream.readline())
+            if (
+                not isinstance(header, dict)
+                or header.get("type") != "session"
+                or not isinstance(header.get("id"), str)
+                or not header["id"]
+            ):
+                raise ValueError
+            files[header["id"]].append(path)
+        except (ValueError, RecursionError):
+            invalid += 1
+    return files, invalid
+
+
+def pi_manager():
+    # Official Pi launcher and npm installations, respectively.
+    pi = Path(shutil.which("pi") or "~/.pi/agent/bin/pi").expanduser().resolve()
+    install = pi.parent.parent / "install"
+    current = install / "current-version"
+    if current.is_file():
+        version = current.read_text().strip()
+        if not re.fullmatch(r"[0-9][\w.+-]*", version):
+            raise ValueError("Pi 版本文件无效")
+        pi = (install / "releases" / version / "node_modules/.bin/pi").resolve()
+    for parent in pi.parents:
+        if parent.name == "dist" and (parent / "core/session-manager.js").is_file():
+            return parent / "core/session-manager.js"
+    raise ValueError("未找到 Pi 的 session-manager.js，请先安装 Pi CLI")
+
+
+@contextmanager
+def worker(command):
+    # Keep one projector and one writer for the run. No transcripts in temp files.
+    with subprocess.Popen(
+        command, stdin=subprocess.PIPE, stdout=subprocess.PIPE
+    ) as proc:
+        if proc.stdout.readline().strip() != b"ready":
+            raise OSError(f"启动失败：{command[0]}")
+
+        def send(data):
+            proc.stdin.write(
+                json.dumps(data, ensure_ascii=False, separators=(",", ":")).encode()
+                + b"\n"
+            )
+            proc.stdin.flush()
+            reply = proc.stdout.readline()
+            if not reply:
+                raise OSError(f"子进程异常退出：{command[0]}")
+            return reply.strip()
+
+        yield send
+        proc.stdin.close()
+        if proc.wait():
+            raise OSError(f"子进程异常退出：{command[0]}")
+
+
+def fingerprint(role, kind, text, name=None, call=None):
+    return role, kind, hashlib.sha256(text.encode()).digest(), name, call
+
+
+def keys(record, wire):
+    role = record["role"].lower()
+    kind, value = next(iter(record["content"].items()))
+    if kind == "Text":
+        yield fingerprint(role, "text", value)
+    elif kind == "Reasoning":
+        yield fingerprint(role, "reasoning", value)
+        if wire and wire.startswith("{"):
+            yield reasoning_key(json.loads(wire))
+    else:
+        call = value["call_id"]
+        for cid in {call, call.split("|", 1)[0]}:
+            if kind == "ToolCall":
+                yield fingerprint(
+                    role, "tool-call", value["arguments"], value["name"], cid
+                )
+            elif kind == "ToolResult":
+                text = value["content"]
+                yield fingerprint(role, "tool-result", text, value["name"], cid)
+                if wire or not text.strip():
+                    yield fingerprint(
+                        role,
+                        "tool-result",
+                        wire or "(no tool output)",
+                        value["name"],
+                        cid,
+                    )
+
+
+def reasoning_key(item):
+    # Responses can carry encrypted reasoning without any display text.
+    return fingerprint("assistant", "signature", json.dumps(item, sort_keys=True))
+
+
+def map_refs(db, sid, parts):
+    ledger, blocked = {}, set()
+    for raw, ref, n in db.execute(
+        "SELECT raw_id, ref, ref_num FROM refs WHERE session_id=?", (sid,)
+    ):
+        if ref == "BLOCKED" and n is None:
+            blocked.add(raw)
+            continue
+        if (
+            type(n) is not int
+            or not 1 <= n <= 9_999_999
+            or ref != f"m{n:05d}"
+            or n in ledger
+        ):
+            raise Skip("引用账本冲突")
+        ledger[n] = raw
+    dead = {
+        n
+        for (n,) in db.execute(
+            "SELECT ref_num FROM dead_refs WHERE session_id=?", (sid,)
+        )
+    }
+    if not dead.issubset(ledger):
+        raise Skip("失效引用不在账本中")
+    refs = [None] * max(ledger, default=0)
+    positions = defaultdict(list)
+    pinned = {}
+    for i, (raw, record, wire) in enumerate(parts):
+        if raw in pinned:
+            raise Skip("Pi 消息 ID 重复")
+        pinned[raw] = i
+        for key in keys(record, wire):
+            positions[key].append(i)
+
+    # Old hosts used either pinned Pi entry IDs or generated Responses IDs.
+    # In the latter case require a unique order-preserving match in BOTH directions.
+    candidates, matched = [], {}
+    previous = -1
+    for raw, ref, n, digest, body in db.execute(
+        """
+        SELECT m.msg_id, m.ref, m.ref_num, m.content_hash, c.bytes FROM messages m
+        LEFT JOIN content c ON c.hash=m.content_hash
+        WHERE m.session_id=? AND m.retired_at IS NULL AND m.ref IS NOT NULL
+        ORDER BY m.seq
+    """,
+        (sid,),
+    ):
+        # Protected tool exchanges may be inside an old fold, but own no number.
+        if n is None:
+            if ref != "BLOCKED" or raw not in blocked:
+                raise Skip("受保护消息与账本不一致")
+        elif (
+            ledger.get(n) != raw
+            or ref != f"m{n:05d}"
+            or n in dead
+            or refs[n - 1] is not None
+        ):
+            raise Skip("消息引用与账本不一致")
+        if not body or hashlib.sha256(body).hexdigest() != digest:
+            raise Skip("旧消息正文缺失或校验失败")
+        msg = json.loads(body)
+        if msg["id"] != raw or raw in matched:
+            raise Skip("旧消息 ID 重复或不一致")
+        if msg["contentType"] == "reasoning" and msg.get("rawResponsesItem"):
+            key = reasoning_key(msg["rawResponsesItem"])
+        else:
+            key = fingerprint(
+                msg["role"],
+                msg["contentType"],
+                msg["text"],
+                msg.get("toolName"),
+                msg.get("toolCallId"),
+            )
+        options = positions.get(key, [])
+        if raw in pinned:
+            options = [pinned[raw]] if pinned[raw] in options else []
+        elif not re.fullmatch(r"h_[0-9a-f]{16}(?:_[0-9]+)?", raw):
+            raise Skip("当前 Pi 分支缺少消息 ID")
+        j = bisect_right(options, previous)
+        if j == len(options):
+            raise Skip("Pi 消息内容或顺序不匹配")
+        previous = matched[raw] = options[j]
+        if n is not None:
+            refs[n - 1] = previous
+        candidates.append((raw, options))
+    end = len(parts)
+    for raw, options in reversed(candidates):
+        end = options[bisect_left(options, end) - 1]
+        if matched[raw] != end:
+            raise Skip("重复消息无法唯一定位")
+    return refs, matched
+
+
+def convert_blocks(db, sid, positions, messages):
+    rows = {
+        bid: (active, tier, payload)
+        for bid, active, tier, payload in db.execute(
+            "SELECT block_id, active, tier, payload_json FROM blocks WHERE session_id=? ORDER BY ord",
+            (sid,),
+        )
+    }
+    seen, blocks = set(), []
+    recorded, owners = set(), set()
+
+    def visit(bid, root):
+        if bid in seen or bid not in rows:
+            raise Skip("压缩块缺失、重复或循环引用")
+        seen.add(bid)
+        active, tier, payload = rows[bid]
+        b = json.loads(payload)
+        if (
+            b["blockId"] != bid
+            or not re.fullmatch(r"b[1-9]\d*", bid)
+            or b["active"] != active
+            or bool(active) != root
+            or b["tier"] != tier
+            or tier not in (1, 2, 3)
+            or not b["summary"].strip()
+            or b.get("retired")
+            or b.get("restoredInline")
+            or not re.fullmatch(r"r[1-9]\d*", b["runId"])
+        ):
+            raise Skip("压缩块元数据异常")
+        for field in ("directMessageIds", "effectiveMessageIds", "directBlockIds"):
+            ids = b[field]
+            if not isinstance(ids, list) or len(set(ids)) != len(ids):
+                raise Skip("压缩块覆盖关系异常")
+        covered = set(b["directMessageIds"])
+        for child in b["directBlockIds"]:
+            nested = visit(child, False)
+            if not covered.isdisjoint(nested) or rows[child][1] > tier:
+                raise Skip("压缩块嵌套关系异常")
+            covered.update(nested)
+        # Older TS ranges sometimes also list a neighbour's tool pair in
+        # effectiveMessageIds. Keep its direct owner only, never lose coverage.
+        effective = set(b["effectiveMessageIds"])
+        if not covered or not covered <= effective or not effective.issubset(positions):
+            raise Skip("压缩块缺少可验证的原文")
+        if root:
+            recorded.update(effective)
+        ids = [
+            messages[positions[k]]["id"]
+            for k in b["effectiveMessageIds"]
+            if k in covered
+        ]
+        # Rust's SyncBlocks needs an original anchor even for a pure T2/T3 merge.
+        blocks.append(
+            {
+                "id": bid,
+                "run": int(b["runId"][1:]),
+                "tier": f"T{tier}",
+                "topic": b.get("topic"),
+                "summary": b["summary"],
+                "direct": ids,
+                "effective": ids,
+                "direct_blocks": b["directBlockIds"],
+                "compressed_tokens": b["compressedTokens"],
+                "created_at": b["createdAt"],
+                "survived": b["survivedCount"],
+                "generation": b["generation"].capitalize(),
+                "active": root,
+                "expanded": False,
+                "restored_inline": False,
+                "span": [b["startRef"], b["endRef"]],
+                "compress_call_id": b.get("compressCallId"),
+            }
+        )
+        return covered
+
+    for bid, (active, _, _) in rows.items():
+        if active:
+            covered = visit(bid, True)
+            if not owners.isdisjoint(covered):
+                raise Skip("多个活跃块直接覆盖同一消息")
+            owners.update(covered)
+    if recorded != owners:
+        raise Skip("压缩块覆盖关系不完整")
+    return blocks
+
+
+def convert(db, sid, target, path, project):
+    before = path.stat()
+    parts = json.loads(project([str(path), target]))
+    after = path.stat()
+    if (
+        not parts
+        or not os.path.samestat(before, after)
+        or before.st_mtime_ns != after.st_mtime_ns
+    ):
+        raise Skip("Pi 文件变化、格式不支持或当前分支为空")
+    refs, positions = map_refs(db, sid, parts)
+    messages = [part[1] for part in parts]
+    blocks = convert_blocks(db, sid, positions, messages)
+    last, block, run, stats, state = db.execute(
+        """
+        SELECT updated_at, next_block_id, next_run_id, stats_json, kstate_json
+        FROM sessions WHERE session_id=?
+    """,
+        (sid,),
+    ).fetchone()
+    usage = json.loads(stats)
+    kernel = json.loads(state).get("stats", {})
+    return {
+        "session": target,
+        "messages": messages,
+        "refs": refs,
+        "blocks": blocks,
+        "last_seen": last,
+        "next_block": block,
+        "next_run": run,
+        "requests": usage.get("requests", 0),
+        "input_tokens": usage.get("inputTokens", 0),
+        "cached_tokens": usage.get("cachedTokens", 0),
+        "output_tokens": usage.get("outputTokens", 0),
+        "cache_samples": usage.get("cacheSamples", 0),
+        "stats": {
+            "tokens_compressed": kernel.get("tokensCompressed", 0),
+            "compression_count": kernel.get("compressionCount", len(blocks)),
+            "absorbed_tokens": kernel.get("absorbedTokens", 0),
+            "stored_count": kernel.get("storedCount", 0),
+            "retrieval_count": kernel.get("retrievalCount", 0),
+        },
+    }
+
+
+def destination(root):
+    root = root.expanduser().resolve()
+    marker = root / ".bili-pi-migration"
+    root.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if marker.is_symlink():
+        raise ValueError("迁移标记不能是符号链接")
+    if not marker.is_file():
+        if any(root.iterdir()):
+            raise ValueError("目标目录非空，请使用独立空目录，不要指向现有库")
+        marker.touch(mode=0o600, exist_ok=False)
+    if (root / "pi").is_symlink() or (root / "pi/sessions.redb").is_symlink():
+        raise ValueError("目标库不能是符号链接")
+    return root / "pi"
+
+
+def migrate(db, args):
+    files, invalid = pi_files(args.pi_dir.expanduser())
+    sessions = list(
+        db.execute("""
+        SELECT s.session_id, MIN(c.conversation_id), COUNT(c.conversation_id)
+        FROM sessions s LEFT JOIN conversations c ON c.session_id=s.session_id AND c.namespace='pi'
+        WHERE s.namespace='pi' GROUP BY s.session_id
+    """)
+    )
+    if not sessions:
+        raise ValueError("旧库中没有 Pi 会话")
+    targets = Counter(alias or sid for sid, alias, _ in sessions)
+    engine = os.getenv("BILI_RS_BIN") or REPO / "target/release/billion-context-proxy"
+    if b"pi-import" not in subprocess.check_output([engine, "--help"]):
+        raise ValueError("请先编译支持 pi-import 的新版 Rust 引擎")
+    node = (
+        shutil.which("node")
+        or Path(os.getenv("XDG_DATA_HOME") or "~/.local/share").expanduser()
+        / "pi-node/current/bin/node"
+    )
+    counts, skipped, tiers = Counter(), Counter(), Counter()
+    total = db.execute(
+        "SELECT COUNT(*) FROM blocks JOIN sessions USING(session_id) WHERE namespace='pi' AND active=1"
+    ).fetchone()[0]
+    print(
+        f"旧库：{len(sessions)} 个 Pi 会话，{total} 个活跃块；无效 Pi 文件头：{invalid}",
+        flush=True,
+    )
+    with worker([node, REPO / "plugins/pi/migrate.mjs", pi_manager()]) as project:
+        dest = "--dry-run" if args.dry_run else destination(args.output)
+        with worker([engine, "pi-import", dest]) as write:
+            for i, (sid, alias, count) in enumerate(sessions, 1):
+                target = alias or sid
+                if i % 100 == 0:
+                    print(
+                        f"正在处理第 {i}/{len(sessions)} 个会话…",
+                        file=sys.stderr,
+                        flush=True,
+                    )
+                try:
+                    paths = files.get(target, [])
+                    if count > 1 or targets[target] != 1 or len(paths) > 1:
+                        raise Skip("会话 ID 重复或映射不唯一")
+                    if not paths:
+                        raise Skip("未找到 Pi 文件")
+                    try:
+                        data = convert(db, sid, target, paths[0], project)
+                    except (
+                        ValueError,
+                        KeyError,
+                        TypeError,
+                        AttributeError,
+                        RecursionError,
+                    ) as err:
+                        raise Skip("旧记录损坏或字段不兼容") from err
+                    status = write(data).decode()
+                    if status == "conflict":
+                        raise Skip("目标已存在不同数据，不覆盖")
+                    if status not in ("valid", "imported", "existing"):
+                        raise Skip(f"引擎校验失败：{status}")
+                    tiers.update(b["tier"] for b in data["blocks"] if b["active"])
+                    counts[status] += 1
+                    del data
+                except Skip as reason:
+                    skipped[str(reason)] += 1
+                    if args.details:
+                        print(f"{target!r}：{reason}")
+    if args.dry_run:
+        print(f"预检查通过：{counts['valid']}；未写入 redb")
+    else:
+        print(
+            f"已写入并回读：{counts['imported']}；已存在且复核一致：{counts['existing']}；目录：{dest}"
+        )
+    print(
+        f"活跃块：{sum(tiers.values())}/{total}（T1 {tiers['T1']} / T2 {tiers['T2']} / T3 {tiers['T3']}）；跳过会话：{sum(skipped.values())}"
+    )
+    for reason, n in skipped.most_common():
+        print(f"  {reason}：{n}")
+    return 2 if skipped else 0
+
+
+def main():
+    data = Path(os.getenv("XDG_DATA_HOME") or "~/.local/share")
+    old = Path(os.getenv("BILI_SESSIONS_DIR") or data / "billion-context/sessions")
+    agent = Path(os.getenv("PI_CODING_AGENT_DIR") or "~/.pi/agent")
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--dry-run", action="store_true", help="只读检查，不创建目标库")
+    parser.add_argument(
+        "--db", type=Path, default=old / "index.db", help="旧版 SQLite 文件"
+    )
+    parser.add_argument(
+        "--pi-dir", type=Path, default=agent / "sessions", help="Pi JSONL 会话目录"
+    )
+    parser.add_argument(
+        "--output",
+        type=Path,
+        default=data / "bili-rs/migrated-sessions",
+        help="独立迁移目录",
+    )
+    parser.add_argument("--details", action="store_true", help="列出跳过的 Pi 会话 ID")
+    args = parser.parse_args()
+    os.umask(0o077)
+    try:
+        with source(args.db) as db:
+            return migrate(db, args)
+    except (OSError, sqlite3.Error, ValueError, subprocess.SubprocessError) as exc:
+        parser.exit(1, f"迁移中止：{exc}\n")
+
+
+if __name__ == "__main__":
+    sys.exit(main())

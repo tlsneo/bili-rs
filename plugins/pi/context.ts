@@ -44,7 +44,7 @@ function appendedFrom(ctx: ExtensionContext, messages: Messages, previous?: Chec
 
 // IDs address Pi's untouched context, not the already-folded model view. An
 // edit at the same position must not inherit a reference to different text.
-function encode(m: Message, index: number) {
+export function encode(m: Message, index: number) {
   if (m.role === "system" || (m.role === "bashExecution" && m.excludeFromContext)) return [];
   const role = m.role === "assistant" ? "Assistant" : m.role === "toolResult" ? "Tool" : "User";
   const record = (content: object, part = 0, media = false) => {
