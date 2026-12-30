@@ -662,7 +662,7 @@ def load_blocks(db, sid):
     return blocks, required
 
 
-def convert_blocks(rows, positions, messages, moved, by_raw, duplicates):
+def convert_blocks(rows, positions, messages, moved, by_raw, duplicates, retired=()):
     claims = Counter(
         raw for b in rows if b["active"] for raw in b["effectiveMessageIds"]
     )
@@ -732,8 +732,14 @@ def convert_blocks(rows, positions, messages, moved, by_raw, duplicates):
         span = b["span"]
         for i, edge in enumerate((min, max)):
             # Never restamp twice: old numbers can overlap the current ledger.
-            if span[i] in aliases or (
-                span[i] in moved and not moved[span[i]].isdisjoint(original)
+            if (
+                span[i] in aliases
+                or (span[i] in moved and not moved[span[i]].isdisjoint(original))
+                or (
+                    not b["active"]
+                    and span[i] in retired
+                    and all(k in by_raw for k in kept)
+                )
             ):
                 n = edge(by_raw[k] for k in kept if k in by_raw)
                 span[i] = f"m{n:05d}"
@@ -766,9 +772,23 @@ def convert(db, sid, target, path, project, diagnose=False):
     refs, positions, moved, by_raw, duplicates = map_refs(
         db, sid, parts, diagnose, state, required
     )
+    # A consumed block's requested edge can outlive the row it named. Keep
+    # the retired number reserved; only the child's verified coverage can re-anchor it.
+    retired = set()
+    if any(not b["active"] for b in rows):
+        retired = {
+            ref
+            for raw, ref, n in db.execute(
+                """SELECT msg_id, ref, ref_num FROM messages
+                   WHERE session_id=? AND retired_at IS NOT NULL AND ref_num IS NOT NULL
+                     AND ref_num NOT IN (SELECT ref_num FROM dead_refs WHERE session_id=?)""",
+                (sid, sid),
+            )
+            if raw not in positions and by_raw.get(raw) == n and ref == f"m{n:05d}"
+        }
     messages = [part[1] for part in parts]
     blocks, aliases = convert_blocks(
-        rows, positions, messages, moved, by_raw, duplicates
+        rows, positions, messages, moved, by_raw, duplicates, retired
     )
     usage = json.loads(stats)
     kernel = state.get("stats", {})

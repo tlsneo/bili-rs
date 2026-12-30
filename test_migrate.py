@@ -395,6 +395,31 @@ class MigrationTest(unittest.TestCase):
             with self.assertRaisesRegex(migrate.Skip, "b3.*covered_hash"):
                 convert()
             db.rollback()
+            # A child can still cite a retired message outside its final coverage.
+            db.execute("INSERT INTO refs VALUES('old','retired','m00005',5)")
+            db.execute(
+                "INSERT INTO messages VALUES('old',5,'retired','m00005',5,'unused',7)"
+            )
+            child = json.loads(
+                db.execute(
+                    "SELECT payload_json FROM blocks WHERE block_id='b1'"
+                ).fetchone()[0]
+            )
+            child["endRef"] = "m00005"
+            db.execute(
+                "UPDATE blocks SET payload_json=? WHERE block_id='b1'",
+                (json.dumps(child),),
+            )
+            expected = dict(original_data, refs=[*original_data["refs"], None])
+            self.assertEqual(convert(), expected)
+            db.execute(
+                "UPDATE blocks SET payload_json=? WHERE block_id='b3'",
+                (json.dumps(dict(block, startRef="m00005")),),
+            )
+            self.assertEqual(convert()["blocks"][2]["span"][0], "m00005")
+            db.execute("INSERT INTO dead_refs VALUES('old',5)")
+            self.assertEqual(convert()["blocks"][0]["span"][1], "m00005")
+            db.rollback()
             # Two refs pointing to the same text are not a tool-result alias.
             engine = (
                 os.getenv("BILI_RS_BIN")
