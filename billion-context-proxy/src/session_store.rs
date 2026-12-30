@@ -505,6 +505,11 @@ pub struct Entry {
     /// The provider-reported prompt total of the latest response. When present
     /// the panel shows the billed number instead of the host's estimate.
     pub context_usage: Option<u32>,
+    // A stale sample is usable only for a new fold between provider reports.
+    #[serde(default)]
+    pi_last_usage: Option<u32>,
+    #[serde(default)]
+    pi_fold_credit: u32,
     #[serde(skip)]
     pub context_source: &'static str,
     pub protocol: String,
@@ -574,7 +579,7 @@ pub struct Store {
     dir: Option<Arc<PathBuf>>,
     artifacts: Option<ArtifactStore>,
     prune_policy: PrunePolicy,
-    nudge_growth_tokens: Option<u32>,
+    nudge: billion_context::NudgeConfig,
 }
 
 /// Lightweight startup index for a persisted session. The heavy kernel
@@ -618,6 +623,36 @@ impl Entry {
         self.pi_aliases.get(&r).copied().unwrap_or(r)
     }
 
+    fn credit_fold(&mut self, tokens: u32) {
+        if self.protocol == "pi" {
+            self.pi_fold_credit = self.pi_fold_credit.saturating_add(tokens);
+        }
+    }
+
+    // A report and the folds from that response can arrive in either order.
+    // Only projection settles the credit; reads and billing totals stay untouched.
+    fn pi_meter(&mut self, model: Option<&str>) -> (Option<u32>, u32) {
+        self.context_source = "estimate";
+        let reported = self.context_usage.take();
+        let credit = std::mem::take(&mut self.pi_fold_credit);
+        if self.history.replace || (model.is_some() && model != self.model.as_deref()) {
+            self.pi_last_usage = None;
+            return (None, 0);
+        }
+        // Calibrate omitted system/tool definitions against the pre-fold body.
+        let overhead = match (reported, self.last_projection_estimate) {
+            (Some(total), Some(body)) => total.saturating_sub(body),
+            _ => self.fixed_overhead_estimate.unwrap_or_default(),
+        };
+        if reported.is_none() && credit == 0 {
+            return (None, overhead);
+        }
+        self.pi_last_usage = reported
+            .or(self.pi_last_usage)
+            .map(|n| n.saturating_sub(credit));
+        (self.pi_last_usage, overhead)
+    }
+
     // Billing can advance while the session body is evicted. The index owns
     // these fields, even when the last kernel write predates the response.
     fn sync_usage(&mut self, meta: &SnapshotMeta) {
@@ -655,16 +690,26 @@ impl Store {
             dir: None,
             artifacts: None,
             prune_policy: PrunePolicy::default(),
-            nudge_growth_tokens: None,
+            nudge: Config::new(crate::DEFAULT_CONTEXT_LIMIT).nudge,
         }
     }
 
     pub fn with_compress_settings(mut self, compress: &Value) -> Self {
-        self.nudge_growth_tokens = compress
+        if let Some(step) = compress
             .get("nudgeGrowthTokens")
             .and_then(Value::as_u64)
             .and_then(|tokens| u32::try_from(tokens).ok())
-            .filter(|&tokens| tokens > 0);
+            .filter(|&tokens| tokens > 0)
+        {
+            self.nudge.growth_floor = step;
+            self.nudge.growth_cap = step;
+        }
+        if let Some(required) = compress["requireUsageSampleForPressure"].as_bool() {
+            self.nudge.require_usage_sample_for_pressure = required;
+        }
+        if let Some(rounds) = compress["maxEstimateHoldRounds"].as_f64() {
+            self.nudge.max_estimate_hold_rounds = rounds as u32;
+        }
         self
     }
 
@@ -730,11 +775,7 @@ impl Store {
 
     fn new_session(&self, context_limit: u32, protocol: &str) -> Session {
         let mut config = Config::new(context_limit);
-        if let Some(step) = self.nudge_growth_tokens {
-            // Match the reference: pin both bounds so the step is independent of window size.
-            config.nudge.growth_floor = step;
-            config.nudge.growth_cap = step;
-        }
+        config.nudge.clone_from(&self.nudge);
         Session::new(config)
             .with_estimator(FnEstimator(crate::prune::estimate_tokens))
             .with_view_mode(billion_context::ViewMode::Send)
@@ -954,6 +995,8 @@ impl Store {
             context_tokens_total: 0,
             context_tokens_total_complete: true,
             context_usage: None,
+            pi_last_usage: None,
+            pi_fold_credit: 0,
             context_source: "estimate",
             protocol: String::new(),
             upstream: String::new(),
@@ -994,6 +1037,8 @@ impl Store {
             entry.session = session;
             entry.context_limit = context_limit;
             entry.context_usage = None;
+            entry.pi_last_usage = None;
+            entry.pi_fold_credit = 0;
             entry.fixed_overhead_estimate = None;
         }
         if entry.context_limit != context_limit {
@@ -1228,35 +1273,36 @@ impl Store {
         // already stored stubs first; this is request assembly, not a new prune.
         // A raw estimate alone must never make a previously-pruned conversation
         // look unpruned again.
-        let mut view = messages.to_vec();
+        let mut supplied = messages.to_vec();
         let reapplied = self
             .artifacts
             .as_ref()
-            .map(|artifacts| apply_existing_stubs(&mut view, artifacts, &self.prune_policy))
+            .map(|artifacts| apply_existing_stubs(&mut supplied, artifacts, &self.prune_policy))
             .unwrap_or(0);
-        let assembled_projection = estimate_messages_tokens(&view);
+        let pi = entry.protocol == "pi";
+        // Pi retains hidden exchanges for replay. Budget the projection, not the archive.
+        let mut projected = pi.then(|| {
+            entry.session.project_active_view(
+                std::mem::take(&mut supplied),
+                RenderStrategy::TextOnly,
+                now,
+            )
+        });
+        let view = projected
+            .as_mut()
+            .map_or(&mut supplied, |turn| &mut turn.messages);
+        let assembled_projection = estimate_messages_tokens(view);
         let raw_input_estimate = raw_input_estimate.unwrap_or_else(|| {
-            if reapplied == 0 {
+            if !pi && reapplied == 0 {
                 assembled_projection
             } else {
                 estimate_messages_tokens(messages)
             }
         });
-        // Pi omits system and tool definitions. Carry only the gap from the last
-        // prompt, not its whole token count: the active view may have shrunk.
-        let pi = entry.protocol == "pi";
-        let fixed_overhead_estimate = if pi {
-            let reported = entry.context_usage.take();
-            entry.context_source = "estimate";
-            if model.is_some() && model != entry.model {
-                0
-            } else if let (Some(total), Some(body)) = (reported, entry.last_projection_estimate) {
-                total.saturating_sub(body)
-            } else {
-                entry.fixed_overhead_estimate.unwrap_or_default()
-            }
+        let (usage, fixed_overhead_estimate) = if pi {
+            entry.pi_meter(model.as_deref())
         } else {
-            fixed_overhead_estimate
+            (None, fixed_overhead_estimate)
         };
         let effective_current = assembled_projection.saturating_add(fixed_overhead_estimate);
         let decision = if force_prune && self.artifacts.is_some() {
@@ -1301,7 +1347,7 @@ impl Store {
                 .flat_map(|b| b.effective.iter().map(|id| id.base().to_owned()))
                 .collect();
             report = prune_tool_results(
-                &mut view,
+                view,
                 effective_current,
                 context_limit,
                 &protect_ids,
@@ -1315,38 +1361,40 @@ impl Store {
         if !report.triggered && decision.triggered {
             report.reason = decision.reason.to_string();
         }
-        let raw_messages = messages.to_vec();
-        let pruned_ids = report.pruned_ids.clone();
-        let report_for_return = report.clone();
-        let prune_succeeded = report.pruned_items > 0;
-        let projection_after = if prune_succeeded {
-            estimate_messages_tokens(&view)
+        let projection_after = if report.pruned_items > 0 {
+            estimate_messages_tokens(view)
         } else {
             assembled_projection
         };
         let effective_after = projection_after.saturating_add(fixed_overhead_estimate);
-
+        let decision_tokens = if pi {
+            usage.unwrap_or(effective_after)
+        } else {
+            projection_after
+        };
+        let turn = if let Some(projected) = projected {
+            entry
+                .session
+                .finish_projected_turn(projected, effective_after, usage)
+        } else {
+            let input = TurnInput {
+                messages: &supplied,
+                token_count: decision_tokens,
+                render: RenderStrategy::TextOnly,
+                now,
+            };
+            if entry.history.replace {
+                entry.session.process_turn(input)
+            } else {
+                entry.session.process_active_turn(input)
+            }
+        };
+        let pruned_ids = report.pruned_ids.clone();
+        let prune_succeeded = report.pruned_items > 0;
         if entry.nudge_pending && !entry.nudge_ignored_counted {
             entry.metrics.nudge_ignored += 1;
             entry.nudge_ignored_counted = true;
         }
-        let decision_tokens = if pi {
-            effective_after
-        } else {
-            projection_after
-        };
-        let input = TurnInput {
-            messages: &view,
-            token_count: decision_tokens,
-            render: RenderStrategy::TextOnly,
-            now,
-        };
-        // Pi supplies stable ids. Identical prose in two entries is not a resend.
-        let turn = if entry.history.replace && !pi {
-            entry.session.process_turn(input)
-        } else {
-            entry.session.process_active_turn(input)
-        };
         // Resolve stable refs only after process_turn has allocated them;
         // the artifact metadata then gains source_ref without changing its
         // content-addressed artifact id or the original body.
@@ -1364,7 +1412,7 @@ impl Store {
         }
         entry.tokens = effective_after;
         entry.last_seen = now;
-        entry.last_messages = raw_messages;
+        entry.last_messages = messages.to_vec();
         entry.requests += 1;
         entry.model = model.clone().or_else(|| entry.model.clone());
         entry.ranges = turn.ranges.clone();
@@ -1448,7 +1496,7 @@ impl Store {
             terminal: turn.terminal.is_some(),
             warnings: turn.warnings,
             pruned_ids,
-            prune: Some(report_for_return),
+            prune: Some(report),
             decision_tokens,
             raw_input_estimate,
             assembled_projection_estimate: assembled_projection,
@@ -1641,6 +1689,7 @@ impl Store {
                 // The host, not a tool call, asked for this fold.
                 call_id: None,
             });
+            entry.credit_fold(applied.tokens_compressed);
             let at_requests = entry.requests;
             let reason = format!("auto:{}", plan.reason);
             for block_id in &applied.blocks {
@@ -1928,6 +1977,7 @@ impl Store {
                 call_id: None,
             });
             entry.fold_in_flight = false;
+            entry.credit_fold(applied.tokens_compressed);
             let at_requests = entry.requests;
             for block_id in &applied.blocks {
                 if let Some(block) = entry.session.block(*block_id) {
@@ -2223,6 +2273,7 @@ impl Store {
                             },
                             max_summary,
                         );
+                        entry.credit_fold(applied.tokens_compressed);
                         if let Some(journal) = entry.fold_journal.last_mut() {
                             journal.phase = "applied".to_string();
                             journal.blocks =
@@ -2458,6 +2509,8 @@ impl Store {
                     entry.pi_aliases.clear();
                     entry.fold_journal.clear();
                     entry.context_usage = None;
+                    entry.pi_last_usage = None;
+                    entry.pi_fold_credit = 0;
                     entry.last_prune_requests = None;
                     entry.last_prune_tokens = None;
                     entry.raw_input_estimate = None;
@@ -4342,6 +4395,8 @@ mod tests {
             context_tokens_total: 0,
             context_tokens_total_complete: true,
             context_usage: None,
+            pi_last_usage: None,
+            pi_fold_credit: 0,
             context_source: "estimate",
             protocol: String::new(),
             upstream: String::new(),

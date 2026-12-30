@@ -307,6 +307,237 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn absorbed_compress_exchanges_do_not_create_pi_pressure() {
+        let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let store = Store::with_dir_and_policy(dir.clone(), PrunePolicy::production()).await;
+        let turn = |op: &str, cursor, messages| Turn {
+            conversation_id: "s".into(),
+            operation_id: op.into(),
+            context_limit: 100_000,
+            model: "local".into(),
+            cursor,
+            messages,
+        };
+        let mut messages = vec![
+            Message::text("user", Role::User, "Inspect the chart"),
+            Message::text("a", Role::Assistant, "First section. ".repeat(400)),
+            Message::text("tail", Role::User, "x".repeat(24_000)),
+            Message::text("answer", Role::Assistant, "Fine"),
+            Message::text("end", Role::User, "Continue"),
+        ];
+        store
+            .pi_turn(turn("first", None, messages.clone()))
+            .await
+            .unwrap();
+        for (id, span) in [("old", "m00002–m00002"), ("new", "b1–b1")] {
+            let args = json!({"content": format!("{span} chart\nThe chart showed the baseline measurements before the second round of changes.")});
+            let (receipt, outcome, _) = store
+                .dispatch("s", 100_000, "compress", &args, Some(id), None)
+                .await;
+            assert_eq!(outcome, Some("applied"), "{receipt}");
+            if id == "old" {
+                store
+                    .pi_turn(turn("second", None, messages.clone()))
+                    .await
+                    .unwrap();
+            }
+        }
+        let delta = vec![
+            Message::tool_call("hidden-call", "compress", "old", "c".repeat(240_000)),
+            Message::tool_result("hidden-receipt", "compress", "old", "r".repeat(160_000)),
+            Message::tool_call("read", "read", "file", "{}"),
+            Message::tool_result("file", "read", "file", "f".repeat(40_000)),
+            Message::text("recent", Role::User, "y".repeat(24_000)),
+            Message::text("reply", Role::Assistant, "Ok"),
+            Message::text("last", Role::User, "Continue editing"),
+        ];
+        messages.extend_from_slice(&delta);
+        let cursor = Cursor {
+            turn: 2,
+            parent: "end".into(),
+        };
+        for request in [
+            turn("delta", Some(cursor), delta),
+            turn("full", None, messages),
+        ] {
+            let bytes = store.pi_turn(request).await.unwrap().unwrap();
+            let reply: Value = serde_json::from_slice(&bytes).unwrap();
+            let view = reply["view"].as_array().unwrap();
+            assert!(
+                view.iter()
+                    .all(|m| !m["id"].as_str().unwrap().starts_with("hidden-"))
+            );
+            let guard = store.lock_session("s").await.unwrap();
+            let entry = guard.as_ref().unwrap();
+            assert!(entry.raw_input_estimate.unwrap() > 100_000);
+            assert!(!entry.ranges.is_empty());
+            assert!(
+                reply["nudge"].is_null(),
+                "false pressure at {} tokens",
+                entry.tokens
+            );
+            assert!((22_000..23_000).contains(&entry.tokens), "{}", entry.tokens);
+            assert_eq!(entry.metrics.prune_runs, 0);
+            assert!(
+                view.iter()
+                    .any(|m| m["id"] == "file" && m["text"].is_null())
+            );
+        }
+        drop(store);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn pi_holds_estimated_pressure_twice_and_credits_folds_against_usage() {
+        let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let mut store = Store::with_dir(dir.clone()).await;
+        let turn = |id: &str| Turn {
+            conversation_id: "s".into(),
+            operation_id: id.into(),
+            context_limit: 40_000,
+            model: "local".into(),
+            cursor: None,
+            messages: vec![
+                Message::text("user", Role::User, "Measure"),
+                Message::text("a", Role::Assistant, "a".repeat(48_000)),
+                Message::text("b", Role::Assistant, "b".repeat(56_000)),
+                Message::text("tail", Role::User, "c".repeat(24_000)),
+                Message::text("reply", Role::Assistant, "Ok"),
+                Message::text("last", Role::User, "Continue"),
+            ],
+        };
+        for (id, expected) in [
+            ("1", false),
+            ("2", false),
+            ("3", true),
+            ("measured", true),
+            ("reset", false),
+            ("folded", false),
+            ("burst", false),
+            ("no-credit", false),
+        ] {
+            if id == "measured" || id == "folded" {
+                let usage = Usage {
+                    input: 34_000,
+                    cached: 0,
+                    output: 10,
+                    context: 34_000,
+                };
+                store
+                    .record_usage("s", Some("local"), usage, None)
+                    .await
+                    .unwrap();
+            }
+            if matches!(id, "folded" | "burst") {
+                let r = if id == "folded" { "m00002" } else { "m00003" };
+                let fold = json!({"content": format!("{r}–{r} chart\nThe chart showed the baseline measurements before the second round of changes.")});
+                let (receipt, outcome, _) = store.tool("s", 40_000, "compress", &fold).await;
+                assert_eq!(outcome, Some("applied"), "{receipt}");
+            }
+            if matches!(id, "3" | "folded" | "burst") {
+                drop(store);
+                store = Store::with_dir(dir.clone()).await;
+            }
+            let bytes = store.pi_turn(turn(id)).await.unwrap().unwrap();
+            let reply: Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(reply["nudge"].is_string(), expected, "{id}");
+            let guard = store.lock_session("s").await.unwrap();
+            let entry = guard.as_ref().unwrap();
+            let nudge = &entry.session.state().nudge;
+            match id {
+                "folded" => assert_eq!(nudge.baseline_tokens, 22_000),
+                // No new report: only the second fold's credit is still outstanding.
+                "burst" => assert_eq!(nudge.baseline_tokens, 8_000),
+                "no-credit" => {
+                    assert_eq!(nudge.estimate_hold_streak, 1);
+                    assert_eq!(entry.context_tokens_total, 68_000);
+                }
+                _ => {}
+            }
+        }
+        drop(store);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn pi_replays_emergency_previews_before_measuring_a_resend() {
+        let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let store = Store::with_dir_and_policy(dir.clone(), PrunePolicy::default())
+            .await
+            .with_compress_settings(&json!({"maxEstimateHoldRounds": 0}));
+        let turn = |id: &str| Turn {
+            conversation_id: "s".into(),
+            operation_id: id.into(),
+            context_limit: 40_000,
+            model: "local".into(),
+            cursor: None,
+            messages: vec![
+                Message::text("user", Role::User, "Check measurements"),
+                Message::tool_call("call", "read", "file", "{}"),
+                Message::tool_result("result", "read", "file", "a".repeat(160_000)),
+                Message::text("tail", Role::User, "b".repeat(24_000)),
+                Message::text("reply", Role::Assistant, "Ok"),
+                Message::text("last", Role::User, "Continue"),
+            ],
+        };
+        // A fresh small bill governs nudges, but cannot make a new oversized file fit.
+        let mut tiny = turn("tiny");
+        tiny.conversation_id = "spike".into();
+        tiny.messages.truncate(1);
+        store.pi_turn(tiny).await.unwrap().unwrap();
+        let usage = Usage {
+            input: 1000,
+            cached: 0,
+            output: 20,
+            context: 1000,
+        };
+        store
+            .record_usage("spike", Some("local"), usage, None)
+            .await
+            .unwrap();
+        let mut large = turn("large");
+        large.conversation_id = "spike".into();
+        let bytes = store.pi_turn(large).await.unwrap().unwrap();
+        let reply: Value = serde_json::from_slice(&bytes).unwrap();
+        assert!(reply["nudge"].is_null());
+        assert!(
+            reply["view"][2]["text"]
+                .as_str()
+                .is_some_and(|t| t.contains("[truncated for context space]"))
+        );
+
+        let mut preview = None;
+        for op in ["first", "second", "third"] {
+            let bytes = store.pi_turn(turn(op)).await.unwrap().unwrap();
+            let reply: Value = serde_json::from_slice(&bytes).unwrap();
+            let text = reply["view"][2]["text"].as_str().unwrap();
+            let guard = store.lock_session("s").await.unwrap();
+            let entry = guard.as_ref().unwrap();
+            if let Some(previous) = &preview {
+                assert_eq!(previous, text);
+                assert!((7_000..7_100).contains(&entry.tokens), "{}", entry.tokens);
+                assert!(reply["nudge"].is_null());
+                let stamps = &entry.session.state().nudge;
+                assert_eq!(stamps.last_shown_tokens, entry.tokens);
+                assert_eq!(stamps.shown_by_tier[&1], entry.tokens);
+            } else {
+                assert!(text.contains("[truncated for context space]"));
+                assert!(entry.nudge_pending && reply["nudge"].is_string());
+                preview = Some(text.to_owned());
+            }
+        }
+        let fold = json!({"content": "m00002–m00003 measurements\nThe measurements were collected using the local read tool and checked against the original chart."});
+        let (receipt, outcome, _) = store.tool("s", 40_000, "compress", &fold).await;
+        assert_eq!(outcome, Some("applied"), "{receipt}");
+        let guard = store.lock_session("s").await.unwrap();
+        let nudge = &guard.as_ref().unwrap().session.state().nudge;
+        assert!(nudge.truncate_latch.is_empty());
+        drop(guard);
+        drop(store);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
     async fn latest_prompt_calibrates_pi_status_and_the_next_turn() {
         let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
         let store = Store::with_dir(dir.clone()).await;
