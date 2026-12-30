@@ -104,6 +104,8 @@ impl Entry {
             + size_of_val(self.last_messages.as_slice())
             + self.history.visible.as_deref().map_or(0, size_of_val)
             + self.history.rows.capacity() * size_of::<crate::message_record::MessageRecord>()
+            + self.history.message_pages.capacity() * size_of::<usize>()
+            + self.history.ref_pages.capacity() * size_of::<u32>()
             + state.refs.len() * 256
     }
 }

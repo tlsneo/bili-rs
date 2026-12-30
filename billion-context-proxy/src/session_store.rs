@@ -6053,6 +6053,37 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn mixed_index_pages_survive_a_branch_edit_and_a_cut_inside_a_page() {
+        let (store, dir) = archive_test_store().await;
+        let mut messages: Vec<_> = (0..270)
+            .map(|i| Message::text(format!("id{i}"), Role::User, format!("body {i}")))
+            .collect();
+        // The first entry uses the original singleton format; the rest span several pages.
+        store.prepare("s", 200_000, &messages[..1], 1, None).await;
+        store.prepare("s", 200_000, &messages, 540, None).await;
+        drop(store);
+
+        let store = Store::with_dir(dir.clone()).await;
+        messages[32] = Message::text("changed", Role::User, "replacement");
+        messages.truncate(150);
+        store.prepare("s", 200_000, &messages, 300, None).await;
+        messages.push(Message::text("next", Role::User, "continue"));
+        store.prepare("s", 200_000, &messages, 302, None).await;
+        drop(store);
+
+        let store = Store::with_dir(dir.clone()).await;
+        let guard = store.lock_session("s").await.unwrap();
+        let entry = guard.as_ref().unwrap();
+        assert_eq!(entry.last_messages, messages);
+        let refs = &entry.session.state().refs;
+        assert_eq!(refs.ref_of(&messages[149].id).unwrap().index(), 150);
+        assert_eq!(refs.ref_of(&messages[150].id).unwrap().index(), 272);
+        drop(guard);
+        drop(store);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
     async fn cold_tier_two_append_matches_a_full_turn() {
         let (disk, dir) = archive_test_store().await;
         let full = Store::new(); // No stored prefix: every turn runs on the entire history.

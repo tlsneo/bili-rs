@@ -24,6 +24,29 @@ fn put(change: &mut Change, kind: u8, seq: u64, value: &impl Serialize) -> Resul
     Ok(())
 }
 
+// Page keys are first ordinals, not page numbers. A delta always starts a new
+// page, even if the previous one wasn't full. Old single-row JSON stays valid.
+const PAGE_ROWS: usize = 128;
+
+fn put_page(change: &mut Change, kind: u8, start: u64, rows: &[impl Serialize]) -> Result<()> {
+    if let [row] = rows {
+        return put(change, kind, start, row);
+    }
+    let json = serde_json::to_vec(rows).map_err(err)?;
+    let packed = zstd::bulk::compress(&json, 1).map_err(err)?;
+    change.records.push((kind, start, packed));
+    Ok(())
+}
+
+fn decode_page<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Result<Vec<T>> {
+    if bytes.starts_with(&zstd::zstd_safe::MAGICNUMBER.to_le_bytes()) {
+        let json = zstd::decode_all(bytes).map_err(err)?;
+        serde_json::from_slice(&json).map_err(err)
+    } else {
+        Ok(vec![serde_json::from_slice(bytes).map_err(err)?])
+    }
+}
+
 // Coverage and summary are immutable. A turn only changes these five fields.
 type Flags = (bool, bool, bool, u32, Generation);
 fn flags(b: &Block) -> Flags {
@@ -49,6 +72,8 @@ pub(super) struct History {
     pub replace: bool,
     append_from: Option<usize>,
     pub rows: Vec<MessageRecord>,
+    pub message_pages: Vec<usize>,
+    pub ref_pages: Vec<u32>,
     // Full resends supply their own bodies. Keep only the positions of visible
     // originals and summary anchors; an unfolded transcript needs no map.
     pub source: ViewSource,
@@ -62,29 +87,47 @@ pub(super) struct History {
 impl History {
     pub fn messages(&mut self, messages: &[Message], append: bool) -> Result<()> {
         let mut encoder = zstd::bulk::Compressor::new(1).map_err(err)?;
-        let start = if append { self.rows.len() } else { 0 };
-        for (i, message) in messages.iter().enumerate() {
-            let pos = start + i;
-            let row = MessageRecord::new(message);
-            if self.rows.get(pos) == Some(&row) {
-                continue;
+        let old_len = self.rows.len();
+        let start = if append { old_len } else { 0 };
+        let len = start + messages.len();
+        let first_page = if append { self.message_pages.len() } else { 0 };
+        self.message_pages.extend((old_len..len).step_by(PAGE_ROWS));
+        while self.message_pages.last().is_some_and(|&i| i >= len) {
+            let i = self.message_pages.pop().unwrap();
+            self.pending.records.push((MESSAGE, i as u64, vec![]));
+        }
+        for page in first_page..self.message_pages.len() {
+            let first = self.message_pages[page];
+            let end = self.message_pages.get(page + 1).copied().unwrap_or(len);
+            // A shorter branch can cut a page without editing any surviving row.
+            let mut dirty = end == len && len < old_len;
+            for pos in first..end {
+                let message = &messages[pos - start];
+                let row = MessageRecord::new(message);
+                if self.rows.get(pos) == Some(&row) {
+                    continue;
+                }
+                dirty = true;
+                self.pending
+                    .blobs
+                    .push((row.hash, message_record::encode(message, &mut encoder)?));
+                if pos < old_len {
+                    self.rows[pos] = row;
+                } else {
+                    self.rows.push(row);
+                }
             }
-            put(&mut self.pending, MESSAGE, pos as u64, &row)?;
-            self.pending
-                .blobs
-                .push((row.hash, message_record::encode(message, &mut encoder)?));
-            if pos < self.rows.len() {
-                self.rows[pos] = row;
-            } else {
-                self.rows.push(row);
+            if dirty {
+                put_page(
+                    &mut self.pending,
+                    MESSAGE,
+                    first as u64,
+                    &self.rows[first..end],
+                )?;
             }
         }
-        let len = start + messages.len();
         if append && let Some(visible) = &mut self.visible {
             visible.extend((start..len).map(|i| (i, None)));
-        }
-        for i in len..self.rows.len() {
-            self.pending.records.push((MESSAGE, i as u64, vec![]));
         }
         self.rows.truncate(len);
         Ok(())
@@ -104,7 +147,7 @@ impl History {
         let mut folds_changed = self.reset || self.blocks.len() != state.blocks.len();
         let cursor = state.refs.cursor_hint();
         if std::mem::take(&mut self.reset) {
-            for i in cursor.max(1)..self.cursor {
+            for i in self.ref_pages.drain(..) {
                 self.pending.records.push((REFERENCE, i as u64, vec![]));
             }
             for i in 0..self.blocks.len() {
@@ -115,14 +158,16 @@ impl History {
             self.cursor = 0;
             self.blocks.clear();
         }
-        for i in self.cursor.max(1)..cursor {
-            let r = MsgRef::new(i).unwrap();
-            put(
-                &mut self.pending,
-                REFERENCE,
-                i as u64,
-                &(state.refs.raw_of(r).unwrap(), state.token_snapshot.get(&r)),
-            )?;
+        for first in (self.cursor.max(1)..cursor).step_by(PAGE_ROWS) {
+            let end = (first + PAGE_ROWS as u32).min(cursor);
+            let rows: Vec<_> = (first..end)
+                .map(|i| {
+                    let r = MsgRef::new(i).unwrap();
+                    (state.refs.raw_of(r).unwrap(), state.token_snapshot.get(&r))
+                })
+                .collect();
+            self.ref_pages.push(first);
+            put_page(&mut self.pending, REFERENCE, first as u64, &rows)?;
         }
         self.cursor = cursor;
         for (i, block) in state.blocks.iter().enumerate() {
@@ -319,12 +364,15 @@ impl Store {
                 serde_json::from_slice(&bytes).map_err(err)?;
         }
         for (index, bytes) in read(REFERENCE)? {
-            let r = MsgRef::new(index as u32).ok_or("invalid stored reference")?;
-            let (id, tokens): (MessageId, Option<u32>) =
-                serde_json::from_slice(&bytes).map_err(err)?;
-            state.refs.restore(id, r);
-            if let Some(n) = tokens {
-                state.token_snapshot.insert(r, n);
+            let first = u32::try_from(index).map_err(err)?;
+            entry.history.ref_pages.push(first);
+            let refs = decode_page::<(MessageId, Option<u32>)>(&bytes)?;
+            for (offset, (id, tokens)) in refs.into_iter().enumerate() {
+                let r = MsgRef::new(first + offset as u32).ok_or("invalid stored reference")?;
+                state.refs.restore(id, r);
+                if let Some(n) = tokens {
+                    state.token_snapshot.insert(r, n);
+                }
             }
         }
         for (_, bytes) in read(BLOCK)? {
@@ -347,11 +395,15 @@ impl Store {
         }
         entry.history.cursor = state.refs.cursor_hint();
         entry.history.blocks = state.blocks.iter().map(flags).collect();
-        for (_, bytes) in read(MESSAGE)? {
+        for (index, bytes) in read(MESSAGE)? {
+            if index != entry.history.rows.len() as u64 {
+                return Err("missing message page".into());
+            }
+            entry.history.message_pages.push(index as usize);
             entry
                 .history
                 .rows
-                .push(serde_json::from_slice(&bytes).map_err(err)?);
+                .extend(decode_page::<MessageRecord>(&bytes)?);
         }
         let covered: HashSet<_> = state
             .blocks

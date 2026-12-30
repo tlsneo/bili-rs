@@ -225,8 +225,10 @@ async fn pi_import() {
                 stats.leaf_pages(),
                 stats.fragmented_bytes()
             );
+            // Records can contain many rows. Compare leaves to logical messages,
+            // not to physical records, so one record per message still fails.
             assert!(
-                stats.leaf_pages() * 2 < table.len().unwrap(),
+                stats.leaf_pages() * 2 < (sessions * count) as u64,
                 "Pi records are not sharing pages"
             );
         }
