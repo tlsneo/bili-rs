@@ -854,8 +854,9 @@ impl Store {
             && !entry.history.rows.is_empty()
             && let Some(db) = self.db.clone()
         {
+            let id = key.to_owned();
             guard = tokio::task::spawn_blocking(move || {
-                guard.as_mut().unwrap().load_active(db.as_ref())?;
+                guard.as_mut().unwrap().load_active(db.as_ref(), &id)?;
                 Ok::<_, String>(guard)
             })
             .await
@@ -898,7 +899,7 @@ impl Store {
                 let reader = db.clone();
                 let (updated, change) = tokio::task::spawn_blocking(move || {
                     let change = entry.change(&id, &meta)?;
-                    entry.compact(reader.as_ref())?;
+                    entry.compact(reader.as_ref(), &id)?;
                     Ok::<_, String>((entry, change))
                 })
                 .await

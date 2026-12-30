@@ -12,7 +12,6 @@ const MESSAGE: u8 = 1;
 const BLOCK: u8 = 3;
 const FLAGS: u8 = 4;
 const FOLDS: u8 = 5;
-#[cfg(unix)]
 pub(super) const PI_VIEW: u8 = 6;
 
 fn err(e: impl std::fmt::Display) -> String {
@@ -47,6 +46,13 @@ pub(super) fn unpack(bytes: &[u8]) -> Result<Option<Vec<u8>>> {
     } else {
         Ok(None)
     }
+}
+
+pub(super) fn pi_view(db: &dyn Storage, key: &str) -> Result<Option<Vec<u8>>> {
+    let Some((_, bytes)) = db.read(key, PI_VIEW, 0, 0)?.pop() else {
+        return Ok(None);
+    };
+    Ok(Some(unpack(&bytes)?.unwrap_or(bytes)))
 }
 
 fn decode_page<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Result<Vec<T>> {
@@ -421,7 +427,7 @@ impl Entry {
             .collect()
     }
 
-    pub(super) fn compact(&mut self, db: &dyn Storage) -> Result<()> {
+    pub(super) fn compact(&mut self, db: &dyn Storage, key: &str) -> Result<()> {
         self.index_visible();
         // Validate restored originals before acknowledging even a one-message unfold.
         if self
@@ -429,7 +435,7 @@ impl Entry {
             .iter()
             .any(|m| m.summary_of_block.is_some())
         {
-            return self.load_active(db);
+            return self.load_active(db, key);
         }
         if self.history.source == ViewSource::Cursor
             && let Some(positions) = &self.history.visible
@@ -572,7 +578,7 @@ impl Entry {
         message
     }
 
-    pub(super) fn load_active(&mut self, db: &dyn Storage) -> Result<()> {
+    pub(super) fn load_active(&mut self, db: &dyn Storage, key: &str) -> Result<()> {
         let all;
         let positions = match &self.history.visible {
             Some(visible) => visible,
@@ -601,7 +607,31 @@ impl Entry {
         }
         // Warm turns already captured the exact shapes and fingerprints the model saw.
         if self.history.source == ViewSource::Cold {
-            self.session.restore_view(&messages);
+            // Active rows still include filtered text and hidden tool exchanges.
+            // Limit merge candidates to Pi's last reply without dropping delta inputs.
+            if self.protocol == "pi"
+                && self.history.visible.is_some()
+                && let Some(bytes) = pi_view(db, key)?
+            {
+                #[derive(Deserialize)]
+                struct PatchId {
+                    id: String,
+                }
+                #[derive(Deserialize)]
+                struct Reply {
+                    view: Vec<PatchId>,
+                }
+                let reply: Reply = serde_json::from_slice(&bytes).map_err(err)?;
+                let visible: HashSet<_> = reply.view.into_iter().map(|p| p.id).collect();
+                let view: Vec<_> = messages
+                    .iter()
+                    .filter(|m| m.summary_of_block.is_some() || visible.contains(m.id.as_str()))
+                    .cloned()
+                    .collect();
+                self.session.restore_view(&view);
+            } else {
+                self.session.restore_view(&messages);
+            }
             self.history.source = ViewSource::Wire;
         }
         self.last_messages = messages;

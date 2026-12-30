@@ -130,14 +130,9 @@ impl Store {
             }
             let db = self.db.clone().unwrap();
             let key = key.clone();
-            return tokio::task::spawn_blocking(move || {
-                let Some((_, bytes)) = db.read(&key, records::PI_VIEW, 0, 0)?.pop() else {
-                    return Ok(None);
-                };
-                Ok(Some(records::unpack(&bytes)?.unwrap_or(bytes)))
-            })
-            .await
-            .map_err(|e| e.to_string())?;
+            return tokio::task::spawn_blocking(move || records::pi_view(db.as_ref(), &key))
+                .await
+                .map_err(|e| e.to_string())?;
         }
         let messages = &turn.messages;
         let parent = messages
@@ -252,6 +247,61 @@ mod tests {
         assert_eq!((f.compressed, f.decompressed, f.retrieved), (1, 1, 2));
         assert_eq!(f.tiers, [0; 3]);
         assert_eq!(f.tokens, folded.tokens);
+        drop(store);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn restarted_merge_only_folds_originals_in_the_last_pi_view() {
+        let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let store = Store::with_dir(dir.clone()).await;
+        let turn = |op: &str| Turn {
+            conversation_id: "s".into(),
+            operation_id: op.into(),
+            context_limit: 200_000,
+            model: "local".into(),
+            cursor: None,
+            messages: vec![
+                Message::text("user", Role::User, "Read the chart"),
+                Message::text("a", Role::Assistant, "First section. ".repeat(400)),
+                Message::text("blank", Role::Assistant, "   "),
+                Message::text("middle", Role::Assistant, "The chart shows the baseline"),
+                Message::text("z", Role::Assistant, "Last section. ".repeat(400)),
+                Message::text("tail", Role::User, "x".repeat(24_000)),
+                Message::text("answer", Role::Assistant, "Fine"),
+                Message::text("end", Role::User, "Continue"),
+            ],
+        };
+        store.pi_turn(turn("first")).await.unwrap().unwrap();
+        let summary = "The assistant examined the chart and reported the baseline measurements.";
+        let fold = json!({"content":format!("m00002–m00002 first\n{summary}\nm00005–m00005 last\n{summary}")});
+        let (receipt, outcome, _) = store.tool("s", 200_000, "compress", &fold).await;
+        assert_eq!(outcome, Some("applied"), "{receipt}");
+        let view = store.pi_turn(turn("second")).await.unwrap().unwrap();
+        let view: Value = serde_json::from_slice(&view).unwrap();
+        assert!(
+            !view["view"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|m| m["id"] == "blank")
+        );
+        drop(store);
+        let store = Store::with_dir(dir.clone()).await;
+        let merge = json!({"content":format!("b1–b2 chart\n{summary}")});
+        let (receipt, outcome, _) = store.tool("s", 200_000, "compress", &merge).await;
+        assert_eq!(outcome, Some("applied"), "{receipt}");
+        let guard = store.lock_session("s").await.unwrap();
+        let merged = guard
+            .as_ref()
+            .unwrap()
+            .session
+            .state()
+            .active_blocks()
+            .next()
+            .unwrap();
+        assert_eq!(merged.direct, [billion_context::MessageId::new("middle")]);
+        drop(guard);
         drop(store);
         fs::remove_dir_all(dir).unwrap();
     }
