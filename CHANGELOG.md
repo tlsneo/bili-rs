@@ -1,5 +1,10 @@
 # Changelog
 
+## Pi extension and proxy 0.2.4
+
+- Speed up first sync by encoding new history pages in parallel before a single ordered, durable commit. Pi uses stable message IDs, so it no longer rebuilds a content-matching index every turn.
+- Reduce work when protecting recent messages and pairing tool calls. The storage format is unchanged from 0.2.3. If upgrading from 0.2.2 or earlier, see the backup instructions below.
+
 ## Pi extension and proxy 0.2.3
 
 - Speed up first sync and reduce redb page waste by grouping new message indexes and references. Compress the latest replayable Pi view and compress new text archives when smaller. Existing rows are not rewritten on upgrade.
