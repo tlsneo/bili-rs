@@ -608,9 +608,8 @@ impl Entry {
         // Warm turns already captured the exact shapes and fingerprints the model saw.
         if self.history.source == ViewSource::Cold {
             // Active rows still include filtered text and hidden tool exchanges.
-            // Limit merge candidates to Pi's last reply without dropping delta inputs.
+            // Even before the first fold, Pi's last reply may omit some rows.
             if self.protocol == "pi"
-                && self.history.visible.is_some()
                 && let Some(bytes) = pi_view(db, key)?
             {
                 #[derive(Deserialize)]

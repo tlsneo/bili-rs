@@ -18,7 +18,7 @@ use crate::storage::{Commit, Storage};
 use records::ViewSource;
 use tokio::sync::OwnedMutexGuard;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -1715,7 +1715,7 @@ impl Store {
             archive_fold_spans(artifacts.as_ref(), entry, key, &applied.blocks);
             entry.metrics.fallback_applied_blocks += applied.blocks.len() as u64;
             entry.metrics.fold_applied += applied.blocks.len() as u64;
-            if applied.blocks.is_empty() {
+            if applied.blocks.is_empty() && !applied.errors.is_empty() {
                 entry.metrics.fallback_refused += 1;
                 entry.metrics.fold_refused += 1;
             }
@@ -2217,6 +2217,9 @@ impl Store {
                         let mut carried_turns = 0u64;
                         let mut carried_chars = 0usize;
                         for range in ranges.iter_mut() {
+                            if entry.session.already_folded(range) {
+                                continue;
+                            }
                             let (Boundary::Message(start), Boundary::Message(end)) =
                                 (&range.start, &range.end)
                             else {
@@ -2329,19 +2332,19 @@ impl Store {
                             "\n[host-carried user intent: {carried_turns} user turn(s) inside the folded span, {carried_chars} chars appended because the summary did not cite them]"
                         ));
                         }
-                        let outcome = if applied.errors.is_empty() {
-                            "applied"
-                        } else if applied.blocks.is_empty() {
-                            "refused"
-                        } else {
-                            "partial"
-                        };
                         entry.metrics.fold_applied += applied.blocks.len() as u64;
-                        if applied.blocks.is_empty() {
-                            entry.metrics.fold_refused += 1;
-                        } else if !applied.errors.is_empty() {
-                            entry.metrics.fold_partial += 1;
-                        }
+                        let outcome = match (applied.blocks.is_empty(), applied.errors.is_empty()) {
+                            (true, true) => "success", // Already folded; no new block.
+                            (false, true) => "applied",
+                            (true, false) => {
+                                entry.metrics.fold_refused += 1;
+                                "refused"
+                            }
+                            (false, false) => {
+                                entry.metrics.fold_partial += 1;
+                                "partial"
+                            }
+                        };
                         entry.last_nudge = None;
                         entry.nudge_pending = false;
                         entry.nudge_ignored_counted = false;
@@ -3546,12 +3549,19 @@ fn archive_fold_spans(
             continue;
         };
         let span = format!("{start}–{end}");
-        let Some(text) =
-            message_slice_text(entry, &Boundary::Message(start), &Boundary::Message(end))
-        else {
+        // A ref interval can also contain other blocks' anchors and hidden exchanges.
+        let mut wanted: HashSet<_> = block.effective.iter().collect();
+        let mut text = String::new();
+        for message in &entry.last_messages {
+            if message.summary_of_block.is_none() && wanted.remove(&message.id) {
+                text.push_str(&render_message(message));
+                text.push('\n');
+            }
+        }
+        if text.is_empty() || !wanted.is_empty() {
             entry.metrics.fold_archive_skipped += 1;
             continue;
-        };
+        }
         let Some(artifacts) = artifacts else {
             entry.metrics.fold_archive_skipped += 1;
             continue;
@@ -3795,11 +3805,14 @@ fn message_range_chars(entry: &Entry, ranges: &[RequestedRange]) -> Option<usize
         if start.index() == 0 || end.index() < start.index() {
             return None;
         }
+        if entry.session.already_folded(range) {
+            continue;
+        }
         for message in &entry.last_messages {
             let Some(reference) = entry.session.state().refs.ref_of(&message.id) else {
                 continue;
             };
-            if reference >= *start && reference <= *end {
+            if message.summary_of_block.is_none() && reference >= *start && reference <= *end {
                 total += content_chars(&message.content);
             }
         }

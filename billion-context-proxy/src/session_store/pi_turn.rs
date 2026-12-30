@@ -307,6 +307,65 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn sparse_message_fold_archives_only_its_visible_originals_after_restart() {
+        let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let store = Store::with_dir(dir.clone()).await;
+        let turn = |op: &str| Turn {
+            conversation_id: "s".into(),
+            operation_id: op.into(),
+            context_limit: 200_000,
+            model: "local".into(),
+            cursor: None,
+            messages: vec![
+                Message::text("user", Role::User, "Inspect the report"),
+                Message::text("a", Role::Assistant, "First section. ".repeat(200)),
+                Message::text("middle", Role::Assistant, "Separate section. ".repeat(400)),
+                Message::text("hidden", Role::Assistant, "   "),
+                Message::text("detail", Role::Assistant, "Separate details."),
+                Message::text("blank", Role::Assistant, "  "),
+                Message::text("z", Role::Assistant, "Last section. ".repeat(200)),
+                Message::text("tail", Role::User, "x".repeat(24_000)),
+                Message::text("answer", Role::Assistant, "Fine"),
+                Message::text("end", Role::User, "Continue"),
+            ],
+        };
+        let summary = "The report covers the research and the corresponding implementation notes.";
+        let fold = |span: &str| json!({"content":format!("{span} report\n{summary}")});
+        store.pi_turn(turn("first")).await.unwrap().unwrap();
+        drop(store);
+        let store = Store::with_dir(dir.clone()).await;
+        let (text, outcome, _) = store
+            .tool("s", 200_000, "compress", &fold("m00003–m00005"))
+            .await;
+        assert_eq!(outcome, Some("applied"), "{text}");
+        let (raw, ..) = store
+            .tool("s", 200_000, "retrieve_raw", &json!({"block":"b1"}))
+            .await;
+        assert!(raw.contains("Separate details") && !raw.contains("[hidden]"));
+        store.pi_turn(turn("second")).await.unwrap().unwrap();
+        let (text, outcome, _) = store.tool("s", 200_000, "compress", &fold("b1–b1")).await;
+        assert_eq!(outcome, Some("applied"), "{text}");
+        store.pi_turn(turn("third")).await.unwrap().unwrap();
+        drop(store);
+        let store = Store::with_dir(dir.clone()).await;
+        let request = fold("m00002–m00007");
+        let (text, outcome, _) = store.tool("s", 200_000, "compress", &request).await;
+        assert_eq!(outcome, Some("applied"), "{text}");
+        assert_eq!(store.pi_footer("s").await.unwrap().tiers, [1, 1, 0]);
+        let (raw, ..) = store
+            .tool("s", 200_000, "retrieve_raw", &json!({"block":"b3"}))
+            .await;
+        assert!(raw.contains("First section") && raw.contains("Last section"));
+        assert!(!raw.contains("Separate section") && !raw.contains("[blank]"));
+        store.pi_turn(turn("fourth")).await.unwrap().unwrap();
+        let (text, outcome, count) = store.tool("s", 200_000, "compress", &request).await;
+        assert_eq!((outcome, count), (Some("success"), Some(0)), "{text}");
+        assert!(text.contains("do not resend"));
+        drop(store);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
     async fn absorbed_compress_exchanges_do_not_create_pi_pressure() {
         let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
         let store = Store::with_dir_and_policy(dir.clone(), PrunePolicy::production()).await;
