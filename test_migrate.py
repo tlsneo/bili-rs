@@ -84,6 +84,76 @@ class MigrationTest(unittest.TestCase):
             key("view\n(tool image omitted: model does not support images)"), keys
         )
 
+    def test_replayed_tool_pairs(self):
+        db = sqlite3.connect(":memory:")
+        self.addCleanup(db.close)
+        db.executescript("""
+            CREATE TABLE messages(session_id,seq,msg_id,ref,ref_num,content_hash,retired_at);
+            CREATE TABLE refs(session_id,raw_id,ref,ref_num);
+            CREATE TABLE dead_refs(session_id,ref_num);
+            CREATE TABLE content(hash,bytes);
+        """)
+        full = "call_A|fc_" + "x" * 70
+        wire = full.replace("|", "_")[:64]
+        parts = []
+        for n, (role, kind, text, call) in enumerate(
+            [
+                ("user", "text", "begin", None),
+                ("assistant", "tool-call", "{}", full),
+                ("tool", "tool-result", "original", full),
+                ("user", "text", "end", None),
+            ],
+            1,
+        ):
+            raw, ref = f"h_{n:016x}", f"m{n:05d}"
+            msg = {"id": raw, "role": role, "contentType": kind, "text": text}
+            content = {"Text": text}
+            if call:
+                msg.update(toolName="read", toolCallId=wire)
+                tool = {"name": "read", "call_id": call}
+                if kind == "tool-call":
+                    content = {"ToolCall": dict(tool, arguments=text)}
+                else:
+                    content = {"ToolResult": dict(tool, content=text)}
+            parts.append((str(n), {"role": role.title(), "content": content}, None))
+            body = json.dumps(msg).encode()
+            digest = hashlib.sha256(body).hexdigest()
+            db.execute("INSERT INTO content VALUES(?,?)", (digest, body))
+            db.execute("INSERT INTO refs VALUES('s',?,?,?)", (raw, ref, n))
+            db.execute(
+                "INSERT INTO messages VALUES('s',?,?,?,?,?,NULL)",
+                (n, raw, ref, n, digest),
+            )
+
+        def match():
+            return migrate.map_refs(db, "s", parts)[0]
+
+        self.assertEqual(match(), [0, 1, 2, 3])
+        # The legacy store assigns a late absolute seq to a re-encoded result.
+        db.execute("UPDATE messages SET seq=5 WHERE ref_num=3")
+        self.assertEqual(match(), [0, 1, 2, 3])
+        db.execute("UPDATE messages SET seq=6 WHERE ref_num=1")
+        with self.assertRaisesRegex(migrate.Skip, "顺序冲突（Text）"):
+            match()
+        db.execute("UPDATE messages SET seq=1 WHERE ref_num=1")
+        result = parts[2][1]["content"]["ToolResult"]
+        result["content"] = "different"
+        with self.assertRaises(migrate.Skip):
+            match()
+        result["content"] = "original"
+        other = dict(result, call_id=full + "y")
+        parts.append(
+            ("other", {"role": "Tool", "content": {"ToolResult": other}}, None)
+        )
+        with self.assertRaises(migrate.Skip):
+            match()
+        with self.assertRaisesRegex(migrate.Skip, "同内容工具结果 ID 不符"):
+            migrate.map_refs(db, "s", parts, diagnose=True)
+        parts.pop()
+        db.execute("DELETE FROM messages WHERE ref_num=3")
+        with self.assertRaises(migrate.Skip):
+            match()
+
     def test_resume_and_refuse_changed_input(self):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)

@@ -218,6 +218,76 @@ def tool_mismatch(msg, results):
     return "同调用工具结果正文不符"
 
 
+def tool_pairs(parts):
+    # Pi Responses may sanitize the entire composite ID when replaying to a
+    # different provider. A truncated ID must still identify exactly one pair.
+    aliases = defaultdict(list)
+    for i, (_, record, _) in enumerate(parts):
+        content = record["content"]
+        tool = content.get("ToolCall") or content.get("ToolResult")
+        if not tool:
+            continue
+        full = tool["call_id"]
+        head = full.split("|", 1)[0]
+        ids = {full, head}
+        for value in (full, head):
+            clean = re.sub(r"[^a-zA-Z0-9_-]", "_", value)[:64]
+            ids.update((clean, clean.rstrip("_")))
+        for cid in ids:
+            if cid:
+                aliases[cid].append(i)
+    pairs = {}
+    for cid, indices in aliases.items():
+        if len(indices) != 2:
+            continue
+        i, j = indices
+        call = parts[i][1]["content"].get("ToolCall")
+        result = parts[j][1]["content"].get("ToolResult")
+        if (
+            call
+            and result
+            and call["call_id"] == result["call_id"]
+            and call["name"] == result["name"]
+        ):
+            pairs[cid] = (call["call_id"], i, j)
+    return pairs
+
+
+def match_order(candidates, parts, independent):
+    # SQLite seq records first ingestion, not necessarily the Pi branch order.
+    # Only complete, independently verified tool pairs can leave this sequence.
+    matched, conflicts = {}, defaultdict(list)
+    previous = -1
+    for raw, (ref, options) in candidates.items():
+        if raw in independent:
+            matched[raw] = options[0]
+            continue
+        j = bisect_right(options, previous)
+        if j == len(options):
+            kind = next(iter(parts[options[0]][1]["content"]))
+            conflicts[f"消息顺序冲突（{kind}）"].append(ref)
+            continue
+        previous = matched[raw] = options[j]
+    if conflicts:
+        return None, conflicts
+    end = len(parts)
+    for raw, (_, options) in reversed(candidates.items()):
+        if raw in independent:
+            continue
+        end = options[bisect_left(options, end) - 1]
+        if matched[raw] != end:
+            conflicts["重复消息无法唯一定位"].append(candidates[raw][0])
+    claimed = set()
+    for raw, pos in matched.items():
+        if pos in claimed:
+            kind = next(iter(parts[pos][1]["content"]))
+            conflicts[f"多条旧消息指向同一条 Pi 消息（{kind}）"].append(
+                candidates[raw][0]
+            )
+        claimed.add(pos)
+    return matched, conflicts
+
+
 def map_refs(db, sid, parts, diagnose=False, aligned=False):
     ledger, by_raw, blocked = {}, {}, set()
     for raw, ref, n in db.execute(
@@ -261,10 +331,10 @@ def map_refs(db, sid, parts, diagnose=False, aligned=False):
         for key in keys(record, wire):
             positions[key].append(i)
 
-    # Old hosts used either pinned Pi entry IDs or generated Responses IDs.
-    # In the latter case require a unique order-preserving match in BOTH directions.
-    candidates, matched = [], {}
-    previous = -1
+    pairs = tool_pairs(parts)
+    paired = defaultdict(dict)
+    tool_bodies = None
+    candidates, assigned = {}, set()
     for raw, ref, n, digest, body in db.execute(
         """
         SELECT m.msg_id, m.ref, m.ref_num, m.content_hash, c.bytes FROM messages m
@@ -291,7 +361,7 @@ def map_refs(db, sid, parts, diagnose=False, aligned=False):
                 conflict = "消息已受保护"
             elif n in dead:
                 conflict = "编号已失效"
-            elif n <= len(refs) and refs[n - 1] is not None:
+            elif n in assigned:
                 conflict = "编号重复"
             elif n in ledger and ledger[n] != raw:
                 conflict = "编号已指向其他消息"
@@ -303,38 +373,73 @@ def map_refs(db, sid, parts, diagnose=False, aligned=False):
         if not body or hashlib.sha256(body).hexdigest() != digest:
             raise Skip("旧消息正文缺失或校验失败")
         msg = json.loads(body)
-        if msg["id"] != raw or raw in matched:
+        if msg["id"] != raw or raw in candidates:
             raise Skip("旧消息 ID 重复或不一致")
         key = legacy_key(msg)
-        options = positions.get(key, [])
+        cid = key[-1]
+        pair = (
+            pairs.get(cid)
+            if msg["contentType"] in ("tool-call", "tool-result")
+            else None
+        )
+        if pair:
+            full, i, j = pair
+            key = (*key[:-1], full)
+            pos = i if msg["contentType"] == "tool-call" else j
+            options = [pos] if pos in positions.get(key, ()) else []
+        else:
+            options = positions.get(key, [])
         if raw in pinned:
             options = [pinned[raw]] if pinned[raw] in options else []
         elif not re.fullmatch(r"h_[0-9a-f]{16}(?:_[0-9]+)?", raw):
             raise Skip("当前 Pi 分支缺少消息 ID")
-        j = bisect_right(options, previous)
-        if j == len(options):
+        if not options:
             if not diagnose:
                 raise Skip("Pi 消息内容或顺序不匹配")
-            if options:
-                reason = "消息顺序冲突"
-            elif key in positions:
+            # ID-free comparisons are diagnostic only. Never use them to bind a ref.
+            if cid and tool_bodies is None:
+                tool_bodies = {k[:-1] for k in positions if k[-1]}
+            if key in positions:
                 reason = "正文与 Pi ID 指向不同消息"
+            elif cid and not pair and key[:-1] in tool_bodies:
+                reason = (
+                    "同内容工具调用 ID 不符"
+                    if msg["contentType"] == "tool-call"
+                    else "同内容工具结果 ID 不符"
+                )
             elif msg["contentType"] == "tool-result":
-                reason = tool_mismatch(msg, results.get(msg.get("toolCallId")))
+                reason = tool_mismatch(msg, results.get(key[-1]))
+            elif msg["contentType"] == "tool-call":
+                reason = "工具名或参数不符" if pair else "工具调用未匹配"
             else:
                 reason = "正文不符"
             issues[reason].append(ref)
             continue
-        previous = matched[raw] = options[j]
+        if pair:
+            if pos in paired[cid]:
+                issues["同一工具消息被重复引用"].append(ref)
+            paired[cid][pos] = raw
+        candidates[raw] = (ref, options)
         if n is not None:
+            assigned.add(n)
             if n not in ledger:
                 # Legacy pruning can drop a binding while the live row still carries it.
                 recovered[n] = raw
                 by_raw[raw] = n
                 if n > len(refs):
                     refs.extend([None] * (n - len(refs)))
-            refs[n - 1] = previous
-        candidates.append((raw, options))
+    independent = set()
+    for cid, found in paired.items():
+        full = pairs[cid][0]
+        if len(found) == 2:
+            independent.update(found.values())
+        elif cid not in (full, full.split("|", 1)[0]):
+            raw = next(iter(found.values()))
+            issues["改写 ID 的工具配对不完整"].append(candidates[raw][0])
+    matched, order_issues = match_order(candidates, parts, set())
+    if matched is None and independent:
+        matched, order_issues = match_order(candidates, parts, independent)
+    issues.update(order_issues)
     if issues:
         summary = "；".join(
             f"{reason} {len(items)} 条，首个 {items[0]}"
@@ -352,11 +457,9 @@ def map_refs(db, sid, parts, diagnose=False, aligned=False):
         ):
             if raw in ids or n in recovered or ref in names:
                 raise Skip("待补引用与其他旧消息冲突，无法确认账本")
-    end = len(parts)
-    for raw, options in reversed(candidates):
-        end = options[bisect_left(options, end) - 1]
-        if matched[raw] != end:
-            raise Skip("重复消息无法唯一定位")
+    for raw, pos in matched.items():
+        if raw in by_raw:
+            refs[by_raw[raw] - 1] = pos
     return refs, matched, moved, by_raw
 
 
