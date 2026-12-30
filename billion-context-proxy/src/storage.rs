@@ -15,13 +15,27 @@ pub struct Op {
     pub result: Vec<u8>,
 }
 
+// Hash the canonical operation without allocating a second copy of a full Pi turn.
+struct Fingerprint(Sha256);
+
+impl std::io::Write for Fingerprint {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0.update(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
 impl Op {
     pub fn new(id: String, input: &impl serde::Serialize) -> Result<Self> {
-        let mut digest = Sha256::new();
+        let mut digest = Fingerprint(Sha256::new());
         serde_json::to_writer(&mut digest, input).map_err(|e| e.to_string())?;
         Ok(Self {
             id,
-            fingerprint: digest.finalize().into(),
+            fingerprint: digest.0.finalize().into(),
             result: Vec::new(),
         })
     }

@@ -12,9 +12,8 @@ use std::sync::Arc;
 
 use billion_context::{Content as KContent, Message as KMessage, MessageId, Role};
 use serde_json::{Map, Value, json};
-use sha2::{Digest, Sha256};
 
-use crate::anthropic::estimate_tokens;
+use crate::anthropic::{estimate_tokens, hash16};
 
 pub const SUMMARY_ID_PREFIX: &str = "acp_summary_";
 
@@ -91,13 +90,6 @@ impl ClusterCounter {
             format!("{base}_{n}")
         }
     }
-}
-
-fn hash16(text: &str) -> String {
-    let mut hasher = Sha256::new();
-    hasher.update(text.as_bytes());
-    let digest = hasher.finalize();
-    format!("h_{}", &format!("{digest:x}")[..16])
 }
 
 fn derive_id(role: &str, kind: &str, name: &str, text: &str, media: Option<&str>) -> String {

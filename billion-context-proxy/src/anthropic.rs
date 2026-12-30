@@ -19,11 +19,7 @@ pub const SUMMARY_ID_PREFIX: &str = "acp_summary_";
 /// Content-addressed id: `h_` + first 16 hex chars of SHA-256 over the
 /// canonical identity seed (role|contentType||toolName|text[|media]).
 pub fn hash16(s: &str) -> String {
-    let mut hasher = Sha256::new();
-    hasher.update(s.as_bytes());
-    let digest = hasher.finalize();
-    let hex = format!("{digest:x}");
-    format!("h_{}", &hex[..16])
+    format!("h_{}", hex::encode(&Sha256::digest(s.as_bytes())[..8]))
 }
 
 pub fn derive_id(
