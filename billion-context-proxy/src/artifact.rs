@@ -286,7 +286,22 @@ impl ArtifactStore {
     }
 
     fn body_path(&self, id: &str) -> PathBuf {
-        self.dir.join(format!("{id}.txt"))
+        let packed = self.dir.join(format!("{id}.zst"));
+        if packed.is_file() {
+            packed
+        } else {
+            packed.with_extension("txt")
+        }
+    }
+
+    fn is_body(path: &Path) -> bool {
+        matches!(
+            path.extension().and_then(|s| s.to_str()),
+            Some("txt" | "zst")
+        ) && path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .is_some_and(is_valid_artifact_id)
     }
 
     fn meta_path(&self, id: &str) -> PathBuf {
@@ -295,21 +310,6 @@ impl ArtifactStore {
 
     fn ensure_dir(&self) -> io::Result<()> {
         fs::create_dir_all(self.dir.as_ref())
-    }
-
-    /// Count every body, including orphans, so a crashed write cannot make the
-    /// store look emptier than the disk really is.
-    fn total_body_bytes(&self) -> u64 {
-        let mut bytes = 0u64;
-        if let Ok(entries) = fs::read_dir(self.dir.as_ref()) {
-            for entry in entries.flatten() {
-                let path = entry.path();
-                if path.extension().and_then(|e| e.to_str()) == Some("txt") && path.is_file() {
-                    bytes = bytes.saturating_add(fs::metadata(&path).map(|m| m.len()).unwrap_or(0));
-                }
-            }
-        }
-        bytes
     }
 
     fn index_path(&self) -> PathBuf {
@@ -625,7 +625,7 @@ impl ArtifactStore {
         hasher.update(content.as_bytes());
         let sha256 = hex::encode(hasher.finalize());
         let artifact_id = format!("a_{}", &sha256[..HASH_PREFIX_CHARS]);
-        let body = self.body_path(&artifact_id);
+        let mut body = self.body_path(&artifact_id);
         let meta_path = self.meta_path(&artifact_id);
         if let Ok(mut meta) = self.info(&artifact_id)
             && meta.sha256 == sha256
@@ -658,12 +658,21 @@ impl ArtifactStore {
             self.save_index_locked(&cache)?;
             return Ok(meta);
         }
+        // Quota measures disk bytes. Hashes, offsets and metadata refer to original UTF-8.
+        let packed = zstd::bulk::compress(content.as_bytes(), 1)
+            .map_err(|e| format!("artifact compression: {e}"))?;
+        let bytes = if packed.len() < content.len() && !body.is_file() {
+            body.set_extension("zst");
+            packed.as_slice()
+        } else {
+            content.as_bytes()
+        };
         let new_bytes = if body.is_file() {
             0
         } else {
-            content.len() as u64
+            bytes.len() as u64
         };
-        let current_bytes = self.total_body_bytes();
+        let current_bytes = self.stats().bytes;
         if current_bytes.saturating_add(new_bytes) > self.max_store_bytes {
             return Err(format!(
                 "artifact store quota exceeded: current {} + new {} > limit {}",
@@ -681,7 +690,7 @@ impl ArtifactStore {
             let _ = fs::remove_file(&temp);
             return Err(format!("artifact write: {err}"));
         }
-        if let Err(err) = fs::write(&temp, content.as_bytes()) {
+        if let Err(err) = fs::write(&temp, bytes) {
             let _ = fs::remove_file(&temp);
             return Err(format!("artifact write: {err}"));
         }
@@ -831,22 +840,29 @@ impl ArtifactStore {
         self.resolve_by_message_id(message_id).ok().flatten()
     }
 
-    pub fn read(&self, artifact_id: &str, offset: u64, limit: u64) -> Result<ArtifactRead, String> {
+    fn verified_body(&self, artifact_id: &str) -> Result<(ArtifactMetadata, String), String> {
         let meta = self.info(artifact_id)?;
-        let bytes = fs::read(self.body_path(artifact_id))
-            .map_err(|e| format!("artifact {artifact_id} body: {e}"))?;
-        let mut hasher = Sha256::new();
-        hasher.update(&bytes);
-        let actual = hex::encode(hasher.finalize());
+        let path = self.body_path(artifact_id);
+        let mut bytes = fs::read(&path).map_err(|e| format!("artifact {artifact_id} body: {e}"))?;
+        if path.extension().is_some_and(|ext| ext == "zst") {
+            bytes = zstd::bulk::decompress(&bytes, meta.byte_len.min(MAX_ARTIFACT_BYTES) as usize)
+                .map_err(|e| format!("artifact {artifact_id} decompression: {e}"))?;
+        }
+        let actual = hex::encode(Sha256::digest(&bytes));
         if actual != meta.sha256 {
             return Err(format!(
                 "artifact {artifact_id} hash mismatch: {} != {}",
                 actual, meta.sha256
             ));
         }
-        let byte_len = bytes.len() as u64;
         let full = String::from_utf8(bytes)
             .map_err(|e| format!("artifact {artifact_id} is not UTF-8: {e}"))?;
+        Ok((meta, full))
+    }
+
+    pub fn read(&self, artifact_id: &str, offset: u64, limit: u64) -> Result<ArtifactRead, String> {
+        let (meta, full) = self.verified_body(artifact_id)?;
+        let byte_len = full.len() as u64;
         let limit = limit.clamp(1, MAX_READ_BYTES);
         let mut start = (offset.min(byte_len) as usize).min(full.len());
         while start < full.len() && !full.is_char_boundary(start) {
@@ -880,20 +896,7 @@ impl ArtifactStore {
         limit: usize,
         max_bytes: u64,
     ) -> Result<ArtifactSearch, String> {
-        let meta = self.info(artifact_id)?;
-        let bytes = fs::read(self.body_path(artifact_id))
-            .map_err(|e| format!("artifact {artifact_id} body: {e}"))?;
-        let mut hasher = Sha256::new();
-        hasher.update(&bytes);
-        let actual = hex::encode(hasher.finalize());
-        if actual != meta.sha256 {
-            return Err(format!(
-                "artifact {artifact_id} hash mismatch: {} != {}",
-                actual, meta.sha256
-            ));
-        }
-        let text = String::from_utf8(bytes)
-            .map_err(|e| format!("artifact {artifact_id} is not UTF-8: {e}"))?;
+        let (meta, text) = self.verified_body(artifact_id)?;
         let query = query.trim();
         if query.is_empty() {
             return Err("artifact.search query is empty".into());
@@ -940,9 +943,12 @@ impl ArtifactStore {
         if let Ok(entries) = fs::read_dir(self.dir.as_ref()) {
             for entry in entries.flatten() {
                 let path = entry.path();
-                if path.extension().and_then(|e| e.to_str()) == Some("txt") && path.is_file() {
+                if Self::is_body(&path)
+                    && let Ok(meta) = entry.metadata()
+                    && meta.is_file()
+                {
                     artifacts += 1;
-                    bytes = bytes.saturating_add(fs::metadata(&path).map(|m| m.len()).unwrap_or(0));
+                    bytes = bytes.saturating_add(meta.len());
                 }
             }
         }
@@ -1025,7 +1031,7 @@ impl ArtifactStore {
         if let Ok(entries) = fs::read_dir(self.dir.as_ref()) {
             for entry in entries.flatten() {
                 let path = entry.path();
-                if path.extension().and_then(|e| e.to_str()) == Some("txt")
+                if Self::is_body(&path)
                     && let Some(id) = path.file_stem().and_then(|n| n.to_str())
                 {
                     bodies.insert(id.to_string());
@@ -1116,10 +1122,11 @@ impl ArtifactStore {
                 );
                 continue;
             }
+            let stored_bytes = body.metadata().map(|m| m.len()).unwrap_or_default();
             match fs::remove_file(&body) {
                 Ok(()) => {
                     report.expired_removed = report.expired_removed.saturating_add(1);
-                    report.bytes_reclaimed = report.bytes_reclaimed.saturating_add(parsed.byte_len);
+                    report.bytes_reclaimed = report.bytes_reclaimed.saturating_add(stored_bytes);
                     changed = true;
                     self.audit(
                         "delete",
@@ -1163,9 +1170,12 @@ impl ArtifactStore {
                 push_once(&mut report.uncertain_ids, &artifact_id);
                 continue;
             }
-            match fs::remove_file(self.body_path(&artifact_id)) {
+            let body = self.body_path(&artifact_id);
+            let stored_bytes = body.metadata().map(|m| m.len()).unwrap_or_default();
+            match fs::remove_file(body) {
                 Ok(()) => {
                     report.orphan_bodies_removed = report.orphan_bodies_removed.saturating_add(1);
+                    report.bytes_reclaimed = report.bytes_reclaimed.saturating_add(stored_bytes);
                     changed = true;
                     self.audit(
                         "delete",
@@ -1490,10 +1500,23 @@ mod tests {
             .put(&content, "m1", None, Some("Bash"), Some("c1"))
             .expect("put");
         assert_eq!(meta.byte_len, content.len() as u64);
+        let packed = store.body_path(&meta.artifact_id);
+        let size = packed.metadata().unwrap().len();
+        assert!(size < meta.byte_len);
+        assert_eq!(store.stats().bytes, size);
         let read = store.read(&meta.artifact_id, 0, 32).expect("read");
         assert!(read.text.starts_with("head\n"));
         assert_eq!(read.next_offset, 32);
-        assert!(store.info(&meta.artifact_id).is_ok());
+        let hits = store
+            .search(&meta.artifact_id, "tail", 1, 512)
+            .unwrap()
+            .hits;
+        assert_eq!(hits[0].offset, meta.byte_len - 5);
+        let report = store
+            .cleanup(u64::MAX, 0, &ArtifactProtection::complete())
+            .unwrap();
+        assert_eq!(report.bytes_reclaimed, size);
+        assert!(!packed.exists());
         let _ = fs::remove_dir_all(root);
     }
 
@@ -1507,6 +1530,11 @@ mod tests {
             .put("same output", "m2", Some("m00001"), Some("Bash"), None)
             .expect("second");
         assert_eq!(first.artifact_id, second.artifact_id);
+        let reopened = ArtifactStore::new(&root);
+        assert_eq!(
+            reopened.read(&first.artifact_id, 0, 32).unwrap().text,
+            "same output"
+        );
         let _ = fs::remove_dir_all(root);
     }
 

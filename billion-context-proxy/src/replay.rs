@@ -853,7 +853,7 @@ async fn missing_artifact_is_refused() {
         .expect("artifact");
     std::fs::remove_file(
         root.join("artifacts")
-            .join(format!("{}.txt", meta.artifact_id)),
+            .join(format!("{}.zst", meta.artifact_id)),
     )
     .expect("remove body");
     let (text, outcome, _) = store
@@ -959,8 +959,9 @@ async fn artifact_hash_corruption_is_refused() {
         .expect("artifact");
     let body = root
         .join("artifacts")
-        .join(format!("{}.txt", meta.artifact_id));
-    std::fs::write(&body, b"corrupted").expect("corrupt");
+        .join(format!("{}.zst", meta.artifact_id));
+    let corrupted = zstd::bulk::compress(b"corrupted", 1).unwrap();
+    std::fs::write(&body, corrupted).expect("corrupt");
     let (text, outcome, _) = store
         .tool(
             "corrupt",
