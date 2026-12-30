@@ -98,8 +98,8 @@ pub use prompts::{
     LANGUAGE_PRESERVATION_RULE, TIER2_DISTILL_RULES, TIER3_CONDENSE_RULES,
 };
 pub use session::{
-    Applied, CompressRequest, DecompressOutcome, Hit, RequestedRange, Retrieval, Session, Status,
-    Turn, TurnInput,
+    Applied, CompressRequest, DecompressOutcome, Hit, ProjectedTurn, RequestedRange, Retrieval,
+    Session, Status, Turn, TurnInput,
 };
 pub use state::{Block, Generation, NudgeState, RefEntry, RefMap, State, Stats, Tier};
 #[cfg(feature = "hf-tokenizer")]

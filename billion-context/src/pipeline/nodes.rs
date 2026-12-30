@@ -879,6 +879,11 @@ impl Node for NudgeInject {
         // when the window is this full, waiting for another growth step is not
         // an option. It is still gated on the benefit floor below.
         let pressure = over_limit || emergency;
+        let streak = io.state.nudge.estimate_hold_streak;
+        let hold = cfg.nudge.max_estimate_hold_rounds;
+        let pressure_deferred_no_sample = pressure
+            && cfg.nudge.require_usage_sample_for_pressure
+            && streak > 0 && streak <= hold;
 
         // While a nudge is still unanswered the bar halves; otherwise a session
         // that is already above the limit has to grow a whole step before being
@@ -948,7 +953,7 @@ impl Node for NudgeInject {
             // A sub-threshold pending can never look actionable however hot the
             // band is, otherwise every "success" resets the baselines and the
             // same nudge re-injects each turn.
-            if best_pending < min_pressure_benefit {
+            if best_pending < min_pressure_benefit || pressure_deferred_no_sample {
                 injected = None;
             }
             if let Some(b) = injected {
@@ -1025,7 +1030,9 @@ impl Node for NudgeInject {
         if injected.is_none() {
             if pressure {
                 let label = if emergency { "EMERGENCY" } else { "OVER-LIMIT" };
-                reason = if pending == 0 {
+                reason = if pressure_deferred_no_sample {
+                    format!("{label}: usage {usage_pct}% but the meter reading is estimate-grade (no billing sample landed this cycle, max pending {pending}) — pressure injection held (estimate round {streak} of {hold}) until a usage-grade reading decides or the estimate-hold backstop elapses; hard-overflow backstop unaffected")
+                } else if pending == 0 {
                     format!(
                         "{label}: usage {usage_pct}% but no tier has effective compressible content (T1 effective {pending_t1}, T2 {pending_t2}, T3 {pending_t3}) — nudge suppressed to avoid offering ranges below minCompressRange"
                     )
@@ -1121,8 +1128,11 @@ impl Node for NudgeInject {
             io.state.nudge.last_shown_tokens = ctx.token_count;
         }
 
+        for stamp in io.state.nudge.shown_by_tier.values_mut() {
+            *stamp = (*stamp).min(ctx.token_count);
+        }
+
         if should_inject {
-            io.state.nudge.baseline_tokens = ctx.token_count;
             io.state.nudge.last_shown_tokens = ctx.token_count;
             if let Some(t) = tier {
                 io.state.nudge.shown_by_tier.insert(t as u8, ctx.token_count);
@@ -1160,6 +1170,7 @@ impl Node for NudgeInject {
                 min_pressure_benefit,
                 over_limit,
                 emergency,
+                pressure_deferred_no_sample,
             },
             token_count: ctx.token_count,
             model_context_limit: cfg.model_context_limit,
@@ -1185,6 +1196,30 @@ impl Node for NudgeInject {
 /// against its own relief valve every single turn.
 pub struct EmergencyTruncate;
 
+/// Projected budgets need the same clips as the final safety pass. Replaying
+/// twice must not drop a latch just because the first pass already applied it.
+pub(crate) fn replay_truncations(messages: &mut [Message], state: &mut crate::state::State) {
+    let refs = &state.refs;
+    state.nudge.truncate_latch.retain(|latch| {
+        let Some(id) = refs.raw_of(latch.r) else {
+            return false;
+        };
+        let Some(message) = messages.iter_mut().find(|m| &m.id == id) else {
+            return false;
+        };
+        let current = message.content.body().unwrap_or_default();
+        // A host artifact pointer supersedes a stale excerpt.
+        if current.starts_with(crate::pipeline::ARTIFACT_STUB_PREFIX) {
+            return false;
+        }
+        if current.len() <= latch.text.len() {
+            return current == latch.text;
+        }
+        *message = message.clone().with_body(&latch.text);
+        true
+    });
+}
+
 impl Node for EmergencyTruncate {
     fn name(&self) -> &'static str {
         "emergency-truncate"
@@ -1197,38 +1232,7 @@ impl Node for EmergencyTruncate {
         if cfg.model_context_limit == 0 {
             return;
         }
-
-        // Replay first, before the watermark check. A resend that reinstated the
-        // full payload must be clipped back even if the estimate happens to sit
-        // below the threshold this turn — otherwise the bytes come back the moment
-        // the number dips, and the next turn pays for them again.
-        if !io.state.nudge.truncate_latch.is_empty() {
-            let latched = std::mem::take(&mut io.state.nudge.truncate_latch);
-            let mut keep = Vec::with_capacity(latched.len());
-            for latch in latched {
-                let Some(id) = io.state.refs.raw_of(latch.r).cloned() else {
-                    continue;
-                };
-                let Some(index) = io.messages.iter().position(|m| m.id == id) else {
-                    continue;
-                };
-                let current = io.messages[index].content.body().unwrap_or_default();
-                // A host artifact stub is already a pointer to the bytes a previous
-                // prune moved out of the view. Replaying an older clip over it would
-                // replace the pointer with a staler, less useful excerpt, so the
-                // latch is dropped instead: the stub is the better projection.
-                if current.starts_with(crate::pipeline::ARTIFACT_STUB_PREFIX) {
-                    continue;
-                }
-                if current.len() <= latch.text.len() {
-                    // Same or shorter than what we clipped to: nothing to forgive.
-                    continue;
-                }
-                io.messages[index] = io.messages[index].clone().with_body(&latch.text);
-                keep.push(latch);
-            }
-            io.state.nudge.truncate_latch = keep;
-        }
+        replay_truncations(io.messages, io.state);
 
         let usage = ctx.token_count as f32 / cfg.model_context_limit as f32;
         if usage < cfg.truncate.threshold {

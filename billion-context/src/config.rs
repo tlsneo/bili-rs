@@ -42,6 +42,11 @@ pub struct NudgeConfig {
     pub min_growth_floor: u32,
     pub min_growth_ratio: f32,
     pub emergency_threshold_pct: f32,
+    /// Hold only pressure nudges while waiting for a real usage sample.
+    #[cfg_attr(feature = "serde", serde(default = "require_sample_default"))]
+    pub require_usage_sample_for_pressure: bool,
+    #[cfg_attr(feature = "serde", serde(default = "estimate_hold_default"))]
+    pub max_estimate_hold_rounds: u32,
     /// Multiplier for the shared T2/T3 token-mass threshold. Only consulted
     /// when `tier_growth_tokens.{t2,t3}` are unset.
     pub tier2_growth_multiplier: f32,
@@ -53,6 +58,14 @@ pub struct NudgeConfig {
     /// `max(5_000, round(model_context_limit × 0.01))`; `Some(0)` restores the
     /// legacy any-pending behaviour.
     pub min_pressure_benefit_tokens: Option<u32>,
+}
+
+fn require_sample_default() -> bool {
+    true
+}
+
+fn estimate_hold_default() -> u32 {
+    2
 }
 
 #[derive(Clone, Debug)]
@@ -137,6 +150,8 @@ impl Config {
                 min_growth_floor: 20_000,
                 min_growth_ratio: 0.45,
                 emergency_threshold_pct: 0.95,
+                require_usage_sample_for_pressure: require_sample_default(),
+                max_estimate_hold_rounds: estimate_hold_default(),
                 tier2_growth_multiplier: 1.5,
                 tier_growth_tokens: None,
                 min_pressure_benefit_tokens: None,

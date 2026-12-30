@@ -33,6 +33,29 @@ pub struct TurnInput<'a> {
     pub now: Timestamp,
 }
 
+/// A stable-id turn paused after filtering. The host may replace tool bodies
+/// with stored previews before measuring the payload and finishing the turn.
+#[must_use]
+pub struct ProjectedTurn {
+    pub messages: Vec<Message>,
+    effects: Effects,
+    next: usize,
+    render: RenderStrategy,
+    now: Timestamp,
+}
+
+impl ProjectedTurn {
+    fn new(messages: Vec<Message>, render: RenderStrategy, now: Timestamp) -> Self {
+        Self {
+            messages,
+            effects: Effects::default(),
+            next: 0,
+            render,
+            now,
+        }
+    }
+}
+
 #[derive(Debug)]
 pub struct Turn {
     /// The projection to send. Length differs from the input: folded messages
@@ -320,28 +343,90 @@ impl Session {
     }
 
     fn project(&mut self, input: TurnInput<'_>, reconcile: bool) -> Turn {
-        let mut messages = input.messages.to_vec();
+        let turn = ProjectedTurn::new(input.messages.to_vec(), input.render, input.now);
+        self.state.nudge.estimate_hold_streak = 0;
+        self.finish(turn, input.token_count, reconcile)
+    }
 
-        let mut effects = Effects::default();
-        {
-            let ctx = PipelineContext {
-                config: &self.config,
-                policy: self.policy.as_ref(),
-                estimator: self.estimator.as_ref(),
-                token_count: input.token_count,
-                render: input.render,
-                view: self.view,
-                reconcile,
-                now: input.now,
-            };
-            let mut io = NodeIo {
-                messages: &mut messages,
-                state: &mut self.state,
-                effects: &mut effects,
-            };
-            pipeline::run(&self.pipeline, &mut io, &ctx);
+    /// Pause before recommendation so the host budgets only the visible view.
+    pub fn project_active_view(
+        &mut self,
+        messages: Vec<Message>,
+        render: RenderStrategy,
+        now: Timestamp,
+    ) -> ProjectedTurn {
+        let mut turn = ProjectedTurn::new(messages, render, now);
+        self.run_passes(&mut turn, Some(&pipeline::nodes::Recommend), 0, false);
+        if self.config.model_context_limit != 0 {
+            pipeline::nodes::replay_truncations(&mut turn.messages, &mut self.state);
         }
+        turn
+    }
 
+    /// Finish on the same session. A missing provider sample is an estimate,
+    /// not a zero-token prompt. A credited usage sample can legitimately be zero.
+    pub fn finish_projected_turn(
+        &mut self,
+        mut turn: ProjectedTurn,
+        estimate: u32,
+        usage: Option<u32>,
+    ) -> Turn {
+        let streak = &mut self.state.nudge.estimate_hold_streak;
+        *streak = if usage.is_none() {
+            streak.saturating_add(1)
+        } else {
+            0
+        };
+        let tokens = usage.unwrap_or(estimate);
+        // Like TS preflight, check this outgoing view against the hard window
+        // independently of the previous bill used for the nudge.
+        if estimate >= self.config.model_context_limit && estimate > tokens {
+            self.run_passes(
+                &mut turn,
+                Some(&pipeline::nodes::EmergencyTruncate),
+                tokens,
+                false,
+            );
+            return self.finish(turn, estimate, false);
+        }
+        self.finish(turn, tokens, false)
+    }
+
+    fn run_passes(
+        &mut self,
+        turn: &mut ProjectedTurn,
+        stop_before: Option<&dyn Node>,
+        token_count: u32,
+        reconcile: bool,
+    ) {
+        let remaining = &self.pipeline[turn.next..];
+        let count = stop_before
+            .and_then(|stop| remaining.iter().position(|node| node.name() == stop.name()))
+            .unwrap_or(remaining.len());
+        let ctx = PipelineContext {
+            config: &self.config,
+            policy: self.policy.as_ref(),
+            estimator: self.estimator.as_ref(),
+            token_count,
+            render: turn.render,
+            view: self.view,
+            reconcile,
+            now: turn.now,
+        };
+        let mut io = NodeIo {
+            messages: &mut turn.messages,
+            state: &mut self.state,
+            effects: &mut turn.effects,
+        };
+        pipeline::run(&remaining[..count], &mut io, &ctx);
+        turn.next += count;
+    }
+
+    fn finish(&mut self, mut turn: ProjectedTurn, tokens: u32, reconcile: bool) -> Turn {
+        self.run_passes(&mut turn, None, tokens, reconcile);
+        let ProjectedTurn {
+            messages, effects, ..
+        } = turn;
         self.restore_view(&messages);
         // The protected zone is a property of the view the model is about to see,
         // not of the recommendation pass: `apply_compression` arrives on a later
@@ -476,6 +561,8 @@ impl Session {
             self.state.nudge.baseline_tokens = 0;
             self.state.nudge.last_shown_tokens = 0;
             self.state.nudge.shown_by_tier.clear();
+            self.state.nudge.terminal_streak = 0;
+            self.state.nudge.truncate_latch.clear();
         }
 
         Applied {

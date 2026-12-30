@@ -97,6 +97,7 @@ pub struct NudgeBreakdown {
     pub min_pressure_benefit: u32,
     pub over_limit: bool,
     pub emergency: bool,
+    pub pressure_deferred_no_sample: bool,
 }
 
 #[derive(Clone, Debug)]

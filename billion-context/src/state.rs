@@ -183,6 +183,9 @@ pub struct NudgeState {
     pub last_shown_tokens: u32,
     pub baseline_tokens: u32,
     pub shown_by_tier: HashMap<u8, u32>,
+    /// Counts consecutive estimate-only turns, even below the pressure band.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub estimate_hold_streak: u32,
     pub consecutive_truncations: u32,
     /// Turns in a row where truncation ran and could not free anything. Freed on
     /// its own terms, this number is the difference between "keep trying" and
