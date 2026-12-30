@@ -150,7 +150,64 @@ class MigrationTest(unittest.TestCase):
         with self.assertRaisesRegex(migrate.Skip, "同内容工具结果 ID 不符"):
             migrate.map_refs(db, "s", parts, diagnose=True)
         parts.pop()
-        db.execute("DELETE FROM messages WHERE ref_num=3")
+        # The old snapshot and an archived fold can name the very same result.
+        old, live, call = (f"h_{n:016x}" for n in (3, 5, 2))
+        db.execute("UPDATE messages SET retired_at=7 WHERE ref_num=3")
+        replay = json.dumps(
+            {
+                "id": live,
+                "role": "tool",
+                "contentType": "tool-result",
+                "text": "original",
+                "toolCallId": wire,
+                "toolName": "read",
+            }
+        ).encode()
+        digest = hashlib.sha256(replay).hexdigest()
+        db.execute("INSERT INTO content VALUES(?,?)", (digest, replay))
+        db.execute("INSERT INTO refs VALUES('s',?,'m00005',5)", (live,))
+        db.execute(
+            "INSERT INTO messages VALUES('s',7,?,'m00005',5,?,NULL)", (live, digest)
+        )
+        refs, positions, moved, by_raw, duplicates = migrate.map_refs(
+            db, "s", parts, required={old: "b1"}
+        )
+        self.assertEqual(refs, [0, 1, 2, 3, 2])
+        self.assertEqual(duplicates, [(call, live, old)])
+        messages = [dict(part[1], id=part[0]) for part in parts]
+        blocks = {}
+        for i, ids in enumerate(([call, old], [live, f"h_{4:016x}"]), 1):
+            bid = f"b{i}"
+            blocks[bid] = (
+                1,
+                1,
+                {
+                    "blockId": bid,
+                    "runId": f"r{i}",
+                    "active": True,
+                    "tier": 1,
+                    "summary": "test",
+                    "generation": "young",
+                    "survivedCount": 0,
+                    "compressedTokens": 1,
+                    "createdAt": 1,
+                    "directMessageIds": ids,
+                    "effectiveMessageIds": ids,
+                    "directBlockIds": [],
+                    "startRef": f"m{by_raw[ids[0]]:05d}",
+                    "endRef": f"m{by_raw[ids[1]]:05d}",
+                },
+            )
+        converted, aliases = migrate.convert_blocks(
+            blocks, positions, messages, moved, by_raw, duplicates
+        )
+        self.assertEqual(aliases, {"m00005": "m00003"})
+        self.assertEqual([b["effective"] for b in converted], [["2", "3"], ["4"]])
+        self.assertEqual(converted[1]["span"], ["m00004", "m00004"])
+        db.execute("UPDATE messages SET retired_at=NULL WHERE ref_num=3")
+        with self.assertRaises(migrate.Skip):
+            match()
+        db.execute("DELETE FROM messages WHERE ref_num IN (3,5)")
         with self.assertRaises(migrate.Skip):
             match()
 
@@ -256,6 +313,16 @@ class MigrationTest(unittest.TestCase):
                 return migrate.convert(db, "old", "native", path, project, True)
 
             original_data = convert()
+            # Two refs pointing to the same text are not a tool-result alias.
+            engine = (
+                os.getenv("BILI_RS_BIN")
+                or migrate.REPO / "target/release/billion-context-proxy"
+            )
+            with migrate.worker([engine, "pi-import", "--dry-run"]) as check:
+                duplicate = dict(original_data, refs=[0, 1, 1, 2])
+                self.assertEqual(check(duplicate), b"duplicate Pi ref")
+                duplicate["aliases"] = {"m00002": "m00003"}
+                self.assertEqual(check(duplicate), b"invalid Pi tool result alias")
             db.execute("UPDATE messages SET retired_at=7 WHERE seq=3")
             self.assertEqual(convert(), original_data)
             # A second tombstone can have the same logical ID but different bytes.

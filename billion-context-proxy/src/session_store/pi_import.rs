@@ -1,7 +1,7 @@
 //! Offline only. Python owns the legacy format; this side owns the redb layout.
 use super::*;
 use crate::storage::{Op, Result};
-use billion_context::{MessageId, MsgRef, Stats};
+use billion_context::{MessageId, Stats};
 use std::collections::HashSet;
 use std::io::{self, BufRead};
 
@@ -11,6 +11,8 @@ struct Import {
     messages: Vec<Message>,
     // Position in Pi's projection for m00001, m00002, ...; null reserves a dead ref.
     refs: Vec<Option<usize>>,
+    #[serde(default)]
+    aliases: HashMap<MsgRef, MsgRef>,
     blocks: Vec<Block>,
     next_block: u32,
     next_run: u32,
@@ -24,7 +26,7 @@ struct Import {
 }
 
 impl Import {
-    fn entry(self, store: &Store) -> Result<Entry> {
+    fn entry(mut self, store: &Store) -> Result<Entry> {
         let mut slot = None;
         // Pi supplies the actual model window on the first full resend.
         store.initialize(&mut slot, 200_000, "pi");
@@ -55,6 +57,23 @@ impl Import {
         {
             return Err("invalid Pi transcript".into());
         }
+        // Require both ledger entries to prove the same Pi position. Never
+        // accept chains, aliases for missing messages or duplicates by default.
+        for (&alias, &target) in &self.aliases {
+            let position = |r: MsgRef| self.refs.get(r.index() as usize - 1).copied().flatten();
+            let pos = position(target).ok_or("missing Pi alias target")?;
+            if position(alias) != Some(pos)
+                || self.aliases.contains_key(&target)
+                || !matches!(
+                    entry.last_messages.get(pos).map(|m| &m.content),
+                    Some(Content::ToolResult { .. })
+                )
+            {
+                return Err("invalid Pi tool result alias".into());
+            }
+            self.refs[alias.index() as usize - 1] = None;
+        }
+        entry.pi_aliases = self.aliases;
         for (i, position) in self.refs.into_iter().enumerate() {
             let r = MsgRef::new(i as u32 + 1).ok_or("invalid ref")?;
             let Some(pos) = position else {
@@ -143,6 +162,7 @@ fn verify(store: &Store, db: &dyn Storage, key: &str, expected: &Entry) -> Resul
         || actual.next_block != wanted.next_block
         || actual.stats.compression_count != wanted.stats.compression_count
         || actual.stats.tokens_compressed != wanted.stats.tokens_compressed
+        || loaded.pi_aliases != expected.pi_aliases
         || actual.dead_refs != wanted.dead_refs
         || actual.refs.len() != wanted.refs.len()
         || wanted

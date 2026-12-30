@@ -27,7 +27,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::sync::{Mutex, RwLock};
 
 use billion_context::{
-    Block, BlockId, Boundary, CompressRequest, Config, Content, FnEstimator, Message,
+    Block, BlockId, Boundary, CompressRequest, Config, Content, FnEstimator, Message, MsgRef,
     RangeErrorKind, RenderStrategy, RequestedRange, Role, Session, State, Tier, Timestamp,
     TurnInput,
 };
@@ -537,6 +537,10 @@ pub struct Entry {
     /// stale archive could no longer be addressed safely.
     #[serde(skip)]
     fold_archives: Vec<FoldArchive>,
+    // Legacy Pi replay could assign a second number to the same tool result.
+    // It remains addressable for lookup, not a second message to compress.
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pi_aliases: HashMap<MsgRef, MsgRef>,
     /// Recent exchanges for diagnostics. Durable receipts live outside the entry.
     fold_journal: Vec<FoldJournal>,
     /// True only while the host is inside `apply_compression` for this entry.
@@ -610,6 +614,10 @@ struct SnapshotMeta {
 }
 
 impl Entry {
+    fn lookup_ref(&self, r: MsgRef) -> MsgRef {
+        self.pi_aliases.get(&r).copied().unwrap_or(r)
+    }
+
     // Billing can advance while the session body is evicted. The index owns
     // these fields, even when the last kernel write predates the response.
     fn sync_usage(&mut self, meta: &SnapshotMeta) {
@@ -972,6 +980,7 @@ impl Store {
             speculation: None,
             speculation_last_requests: None,
             summary_budget: SummaryBudgetUsage::default(),
+            pi_aliases: HashMap::new(),
         });
         if !protocol.is_empty() && entry.protocol != protocol {
             entry.protocol = protocol.to_owned();
@@ -1013,6 +1022,7 @@ impl Store {
             // Refs and block ids are re-allocated for the new window; an old
             // archive could no longer be resolved to the same span.
             entry.fold_archives.clear();
+            entry.pi_aliases.clear();
             entry.fold_journal.clear();
             entry.fold_in_flight = false;
             entry.speculation = None;
@@ -2301,11 +2311,16 @@ impl Store {
                         retrieve_raw(entry, artifacts.as_ref(), self.db.as_deref(), args);
                     (text, outcome, None)
                 }
-                Ok(refs) => (
-                    tool::render_retrieval(&entry.session.retrieve(&refs)),
-                    Some("success"),
-                    None,
-                ),
+                Ok(mut refs) => {
+                    for r in &mut refs {
+                        *r = entry.lookup_ref(*r);
+                    }
+                    (
+                        tool::render_retrieval(&entry.session.retrieve(&refs)),
+                        Some("success"),
+                        None,
+                    )
+                }
                 Err(err) => (format!("[retrieve refused: {err}]"), Some("refused"), None),
             },
             "acp_retrieve_raw" | "retrieve_raw" => {
@@ -2435,6 +2450,7 @@ impl Store {
                     entry.last_seen = 0;
                     entry.fold_events.clear();
                     entry.fold_archives.clear();
+                    entry.pi_aliases.clear();
                     entry.fold_journal.clear();
                     entry.context_usage = None;
                     entry.last_prune_requests = None;
@@ -3574,6 +3590,7 @@ fn retrieve_raw(
     }
     for reference in refs {
         let label = reference.to_string();
+        let reference = entry.lookup_ref(reference);
         let Some(raw) = entry.session.state().refs.raw_of(reference) else {
             failures.push(format!("{label}: not addressable in this session"));
             continue;
@@ -3820,7 +3837,8 @@ fn artifact_target(
             .map_err(|e| format!("invalid ref {reference}: {e}"))?;
         let raw = parsed
             .first()
-            .and_then(|reference| entry.session.state().refs.raw_of(*reference))
+            .map(|&r| entry.lookup_ref(r))
+            .and_then(|r| entry.session.state().refs.raw_of(r))
             .ok_or_else(|| format!("ref {reference} is not currently addressable"))?;
         store
             .resolve_by_message_id(raw.as_str())?
@@ -4359,6 +4377,7 @@ mod tests {
             speculation: None,
             speculation_last_requests: None,
             summary_budget: SummaryBudgetUsage::default(),
+            pi_aliases: HashMap::new(),
         };
         let econ = session_economics(&entry);
         assert_eq!(econ.gross, 80 * 7 + 50 * 2);

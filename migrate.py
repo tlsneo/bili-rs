@@ -445,7 +445,7 @@ def map_refs(db, sid, parts, diagnose=False, state=None, required=()):
             options = []
         return msg, key, pair, options
 
-    paired = defaultdict(dict)
+    paired = defaultdict(list)
     tool_bodies = None
     candidates, assigned, by_seq, detached = {}, set(), {}, {}
     for row, match in message_rows(db, sid, required, by_raw, blocked, issues, resolve):
@@ -523,10 +523,7 @@ def map_refs(db, sid, parts, diagnose=False, state=None, required=()):
             issues[reason].append(ref)
             continue
         if pair:
-            pos = options[0]
-            if pos in paired[cid]:
-                issues["同一工具消息被重复引用"].append(ref)
-            paired[cid][pos] = raw
+            paired[pair].append((options[0], raw, cid))
         if extra:
             # Archived rows are absent from the last input, not holes in its order.
             detached[raw] = (ref, options)
@@ -541,13 +538,31 @@ def map_refs(db, sid, parts, diagnose=False, state=None, required=()):
                 by_raw[raw] = n
                 if n > len(refs):
                     refs.extend([None] * (n - len(refs)))
-    independent = set()
-    for cid, found in paired.items():
-        full = pairs[cid][0]
-        if len(found) == 2:
-            independent.update(found.values())
-        elif cid not in (full, full.split("|", 1)[0]):
-            raw = next(iter(found.values()))
+    independent, duplicates = set(), []
+    for (full, i, j), found in paired.items():
+        calls = [raw for pos, raw, _ in found if pos == i]
+        outputs = [raw for pos, raw, _ in found if pos == j]
+        # One live result plus a verified historical encoding of the same Pi pair.
+        if (
+            len(calls) == 1
+            and len(outputs) == 2
+            and outputs[0] in candidates
+            and outputs[1] in detached
+            and all(raw in by_raw for raw in outputs)
+        ):
+            live, archived = outputs
+            duplicates.append((calls[0], live, archived))
+            del detached[archived]
+            outputs.pop()
+        if len(calls) > 1 or len(outputs) > 1:
+            raw = found[-1][1]
+            issues["同一工具消息被重复引用"].append(
+                (candidates.get(raw) or detached[raw])[0]
+            )
+        elif calls and outputs:
+            independent.update((calls[0], outputs[0]))
+        elif found[0][2] not in (full, full.split("|", 1)[0]):
+            raw = found[0][1]
             issues["改写 ID 的工具配对不完整"].append(
                 (candidates.get(raw) or detached[raw])[0]
             )
@@ -579,15 +594,17 @@ def map_refs(db, sid, parts, diagnose=False, state=None, required=()):
         ):
             if raw in ids or n in recovered or ref in names:
                 raise Skip("待补引用与其他旧消息冲突，无法确认账本")
+    for _, live, archived in duplicates:
+        matched[archived] = matched[live]
     for raw, pos in matched.items():
         if raw in by_raw:
             refs[by_raw[raw] - 1] = pos
-    return refs, matched, moved, by_raw
+    return refs, matched, moved, by_raw, duplicates
 
 
-def convert_blocks(rows, positions, messages, moved, by_raw):
+def convert_blocks(rows, positions, messages, moved, by_raw, duplicates):
     seen, blocks = set(), []
-    recorded, owners = set(), set()
+    recorded, owners = set(), {}
 
     def visit(bid, root):
         if bid in seen or bid not in rows:
@@ -632,18 +649,7 @@ def convert_blocks(rows, positions, messages, moved, by_raw):
             raise Skip(f"{bid} 缺少 {len(missing)} 条可验证的原文")
         if root:
             recorded.update(effective)
-        ids = [
-            messages[positions[k]]["id"]
-            for k in b["effectiveMessageIds"]
-            if k in covered
-        ]
-        # Old and new numbers can overlap. Use the covered frontier, never restamp twice.
-        span = [b["startRef"], b["endRef"]]
-        for i, edge in enumerate((min, max)):
-            if span[i] in moved and not covered.isdisjoint(moved[span[i]]):
-                n = edge(by_raw[k] for k in covered if k in by_raw)
-                span[i] = f"m{n:05d}"
-        # Rust's SyncBlocks needs an original anchor even for a pure T2/T3 merge.
+        ids = [k for k in b["effectiveMessageIds"] if k in covered]
         blocks.append(
             {
                 "id": bid,
@@ -661,7 +667,7 @@ def convert_blocks(rows, positions, messages, moved, by_raw):
                 "active": root,
                 "expanded": False,
                 "restored_inline": False,
-                "span": span,
+                "span": [b["startRef"], b["endRef"]],
                 "compress_call_id": b.get("compressCallId"),
             }
         )
@@ -670,12 +676,43 @@ def convert_blocks(rows, positions, messages, moved, by_raw):
     for bid, (active, _, _) in rows.items():
         if active:
             covered = visit(bid, True)
-            if not owners.isdisjoint(covered):
-                raise Skip(f"{bid} 与其他活跃块重复覆盖 {len(owners & covered)} 条原文")
-            owners.update(covered)
-    if recorded != owners:
-        raise Skip(f"压缩块覆盖关系不完整：{len(recorded - owners)} 条原文没有直接归属")
-    return blocks
+            if not covered.isdisjoint(owners):
+                raise Skip(
+                    f"{bid} 与其他活跃块重复覆盖 {len(owners.keys() & covered)} 条原文"
+                )
+            owners.update(dict.fromkeys(covered, bid))
+
+    # Give the result to its call's fold, not to a second fold of the replay.
+    aliases, redundant = {}, set()
+    for call, live, archived in duplicates:
+        choices = [raw for raw in (live, archived) if raw in owners]
+        if len(choices) == 2 and owners[live] != owners[archived]:
+            choices = [raw for raw in choices if owners[raw] == owners.get(call)]
+        if not choices:
+            raise Skip(f"工具结果归属不明：m{by_raw[archived]:05d}")
+        primary = min(choices, key=by_raw.get)
+        alias = live if primary == archived else archived
+        redundant.add(alias)
+        aliases[f"m{by_raw[alias]:05d}"] = f"m{by_raw[primary]:05d}"
+    missing = recorded.difference(owners, redundant)
+    if missing:
+        raise Skip(f"压缩块覆盖关系不完整：{len(missing)} 条原文没有直接归属")
+    for b in blocks:
+        original = b["effective"]
+        kept = [raw for raw in original if raw not in redundant]
+        if not kept:
+            raise Skip(f"{b['id']} 仅覆盖重复工具结果")
+        span = b["span"]
+        for i, edge in enumerate((min, max)):
+            # Never restamp twice: old numbers can overlap the current ledger.
+            if span[i] in aliases or (
+                span[i] in moved and not moved[span[i]].isdisjoint(original)
+            ):
+                n = edge(by_raw[k] for k in kept if k in by_raw)
+                span[i] = f"m{n:05d}"
+        # SyncBlocks needs an original anchor even for a pure T2/T3 merge.
+        b["direct"] = b["effective"] = [messages[positions[k]]["id"] for k in kept]
+    return blocks, aliases
 
 
 def convert(db, sid, target, path, project, diagnose=False):
@@ -708,15 +745,20 @@ def convert(db, sid, target, path, project, diagnose=False):
             for raw in payload["effectiveMessageIds"]:
                 required[raw] = bid
         rows[bid] = active, tier, payload
-    refs, positions, moved, by_raw = map_refs(db, sid, parts, diagnose, state, required)
+    refs, positions, moved, by_raw, duplicates = map_refs(
+        db, sid, parts, diagnose, state, required
+    )
     messages = [part[1] for part in parts]
-    blocks = convert_blocks(rows, positions, messages, moved, by_raw)
+    blocks, aliases = convert_blocks(
+        rows, positions, messages, moved, by_raw, duplicates
+    )
     usage = json.loads(stats)
     kernel = state.get("stats", {})
     return {
         "session": target,
         "messages": messages,
         "refs": refs,
+        **({"aliases": aliases} if aliases else {}),
         "blocks": blocks,
         "last_seen": last,
         "next_block": block,
@@ -825,12 +867,18 @@ def migrate(db, args):
                     status = write(data).decode()
                     if status == "conflict":
                         raise Skip("目标已存在不同数据，不覆盖")
+                    if status == "duplicate Pi ref" and data.get("aliases"):
+                        raise Skip("当前引擎不支持工具结果别名，请重新编译 Rust 引擎")
                     if status not in ("valid", "imported", "existing"):
                         raise Skip(f"引擎校验失败：{status}")
                     tiers.update(b["tier"] for b in data["blocks"] if b["active"])
                     counts[status] += 1
                     if args.session:
-                        print(f"{target!r}：{status}，活跃块 {active[sid]}", flush=True)
+                        aliases = len(data.get("aliases", {}))
+                        print(
+                            f"{target!r}：{status}，活跃块 {active[sid]}，工具结果别名 {aliases}",
+                            flush=True,
+                        )
                     del data
                 except Skip as reason:
                     skipped[str(reason)] += 1
