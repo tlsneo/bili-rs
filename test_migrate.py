@@ -258,6 +258,27 @@ class MigrationTest(unittest.TestCase):
             original_data = convert()
             db.execute("UPDATE messages SET retired_at=7 WHERE seq=3")
             self.assertEqual(convert(), original_data)
+            # A second tombstone can have the same logical ID but different bytes.
+            raw = "h_0123456789abcdef"
+            body = json.dumps(
+                {"id": raw, "role": "user", "contentType": "text", "text": "old"}
+            ).encode()
+            digest = hashlib.sha256(body).hexdigest()
+            db.execute("INSERT INTO content VALUES(?,?)", (digest, body))
+            db.execute(
+                "INSERT INTO messages VALUES('old',8,?,'m00003',3,?,8)", (raw, digest)
+            )
+            self.assertEqual(convert(), original_data)
+            extra = dict(
+                entries[2],
+                id="old",
+                parentId="4",
+                message=dict(entries[2]["message"], content="old"),
+            )
+            path.write_text(original + "\n" + json.dumps(extra))
+            with self.assertRaisesRegex(migrate.Skip, "多个位置.*b3/m00003"):
+                convert()
+            db.execute("DELETE FROM messages WHERE seq=8")
             path.write_text(original.replace(json.dumps("保留原文"), '"changed"'))
             with self.assertRaisesRegex(migrate.Skip, "退役.*不符.*b3/m00003"):
                 convert()
@@ -300,6 +321,15 @@ class MigrationTest(unittest.TestCase):
             with self.assertRaisesRegex(migrate.Skip, "顺序"):
                 migrate.convert(db, "old", "native", path, project)
             db.execute("DELETE FROM state_fields")
+            db.execute("UPDATE messages SET retired_at=7 WHERE seq=3")
+            db.execute(
+                "UPDATE sessions SET tail_json=?",
+                ('{"tailSeqs":[7,4],"tailFolded":false}',),
+            )
+            self.assertEqual(
+                migrate.convert(db, "old", "native", path, project), original_data
+            )
+            db.execute("UPDATE messages SET retired_at=NULL WHERE seq=3")
             db.execute(
                 "UPDATE sessions SET tail_json=?",
                 ('{"tailSeqs":[7,3,4],"tailFolded":true}',),

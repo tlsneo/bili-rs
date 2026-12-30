@@ -290,13 +290,12 @@ def order_candidates(db, sid, state, by_seq, candidates):
             raise Skip("旧库 tailSeqs 与 lastPassIds 的消息顺序不一致")
         order, source = current, label
     if order is None:
-        # Retired rows needed by a fold are fetched after the live scan.
-        order = (by_seq[i] for i in sorted(by_seq))
+        return candidates, source
     return {raw: candidates[raw] for raw in order}, source
 
 
 def match_order(candidates, parts, independent):
-    # Only complete, independently verified tool pairs can leave this sequence.
+    # Detached originals and verified tool pairs have a unique Pi position.
     matched, conflicts = {}, defaultdict(list)
     previous = -1
     for raw, (ref, options) in candidates.items():
@@ -329,7 +328,7 @@ def match_order(candidates, parts, independent):
     return matched, conflicts
 
 
-def message_rows(db, sid, required, by_raw, blocked, issues):
+def message_rows(db, sid, required, by_raw, blocked, issues, resolve):
     # Never restore unrelated branches. Only look up gaps in active folds,
     # and only after preferring the current row for each stable ID.
     missing = dict(required)
@@ -342,18 +341,35 @@ def message_rows(db, sid, required, by_raw, blocked, issues):
         query + " AND m.retired_at IS NULL AND m.ref IS NOT NULL ORDER BY m.seq", (sid,)
     ):
         missing.pop(row[1], None)
-        yield row
+        yield row, resolve(row, f"m{row[3]:05d}" if type(row[3]) is int else "无编号")
     for raw, bid in missing.items():
-        rows = db.execute(query + " AND m.msg_id=?", (sid, raw)).fetchmany(2)
+        rows = db.execute(query + " AND m.msg_id=? ORDER BY m.seq", (sid, raw))
         n = by_raw.get(raw)
-        label = f"{bid}/m{n:05d}" if n is not None else f"{bid}/无编号"
-        if len(rows) != 1:
-            problem = "旧库缺少消息行" if not rows else "旧库存在多条候选原文"
-            issues[problem].append(label)
-        elif n is None and raw not in blocked:
-            issues["摘要原文缺少账本编号"].append(label)
+        ref = f"m{n:05d}" if n is not None else "BLOCKED"
+        label = f"{bid}/{ref}" if n is not None else f"{bid}/无编号"
+        # Only equivalent bindings may collapse across archived wire encodings.
+        chosen = fallback = binding = None
+        for row in rows:
+            match = resolve(row, label)
+            fallback = row, match
+            options = match[-1]
+            if not options:
+                continue
+            candidate = (options[0], (ref, n) if row[2:4] == (None, None) else row[2:4])
+            if options[0] != options[-1]:
+                issues["退役或未编号原文在当前分支重复"].append(label)
+                break
+            if binding is not None and binding != candidate:
+                issues["历史版本对应多个位置或编号"].append(label)
+                break
+            chosen, binding = (row, match), candidate
         else:
-            yield rows[0]
+            if fallback is None:
+                issues["旧库缺少消息行"].append(label)
+            elif n is None and raw not in blocked:
+                issues["摘要原文缺少账本编号"].append(label)
+            else:
+                yield chosen or fallback
 
 
 def map_refs(db, sid, parts, diagnose=False, state=None, required=()):
@@ -401,12 +417,39 @@ def map_refs(db, sid, parts, diagnose=False, state=None, required=()):
             positions[key].append(i)
 
     pairs = tool_pairs(parts)
+
+    def resolve(row, ref):
+        _, raw, _, _, digest, body, _ = row
+        if not body or hashlib.sha256(body).hexdigest() != digest:
+            detail = f"：{ref}" if diagnose else ""
+            raise Skip("旧消息正文缺失或校验失败" + detail)
+        msg = json.loads(body)
+        if msg["id"] != raw:
+            raise Skip("旧消息 ID 不一致")
+        key = legacy_key(msg)
+        pair = (
+            pairs.get(key[-1])
+            if msg["contentType"] in ("tool-call", "tool-result")
+            else None
+        )
+        if pair:
+            full, i, j = pair
+            key = (*key[:-1], full)
+            pos = i if msg["contentType"] == "tool-call" else j
+            options = [pos] if pos in positions.get(key, ()) else []
+        else:
+            options = positions.get(key, [])
+        if raw in pinned:
+            options = [pinned[raw]] if pinned[raw] in options else []
+        elif not re.fullmatch(r"h_[0-9a-f]{16}(?:_[0-9]+)?", raw):
+            options = []
+        return msg, key, pair, options
+
     paired = defaultdict(dict)
     tool_bodies = None
-    candidates, assigned, by_seq = {}, set(), {}
-    for seq, raw, ref, n, digest, body, retired in message_rows(
-        db, sid, required, by_raw, blocked, issues
-    ):
+    candidates, assigned, by_seq, detached = {}, set(), {}, {}
+    for row, match in message_rows(db, sid, required, by_raw, blocked, issues, resolve):
+        seq, raw, ref, n, _, _, retired = row
         extra = retired is not None or ref is None
         if ref is None and n is None:
             n = by_raw.get(raw)
@@ -437,35 +480,12 @@ def map_refs(db, sid, parts, diagnose=False, state=None, required=()):
             if conflict:
                 detail = f"：{ref}，{conflict}" if diagnose else ""
                 raise Skip("消息引用与账本不一致" + detail)
-        if not body or hashlib.sha256(body).hexdigest() != digest:
-            detail = f"：{ref}" if diagnose else ""
-            raise Skip("旧消息正文缺失或校验失败" + detail)
-        msg = json.loads(body)
-        if msg["id"] != raw or raw in candidates:
-            raise Skip("旧消息 ID 重复或不一致")
-        key = legacy_key(msg)
-        cid = key[-1]
-        pair = (
-            pairs.get(cid)
-            if msg["contentType"] in ("tool-call", "tool-result")
-            else None
-        )
-        if pair:
-            full, i, j = pair
-            key = (*key[:-1], full)
-            pos = i if msg["contentType"] == "tool-call" else j
-            options = [pos] if pos in positions.get(key, ()) else []
-        else:
-            options = positions.get(key, [])
-        if raw in pinned:
-            options = [pinned[raw]] if pinned[raw] in options else []
-        elif not re.fullmatch(r"h_[0-9a-f]{16}(?:_[0-9]+)?", raw):
-            if not extra:
-                raise Skip("当前 Pi 分支缺少消息 ID")
-            options = []
-        if extra and (not options or options[0] != options[-1]):
+        if raw in candidates:
+            raise Skip("旧消息 ID 重复")
+        msg, key, pair, options = match
+        cid = msg.get("toolCallId")
+        if extra and not options:
             origin = "退役" if retired is not None else "未编号"
-            problem = "在当前分支重复" if options else "与当前分支不符"
             kind = key[1]
             if kind not in (
                 "text",
@@ -476,7 +496,9 @@ def map_refs(db, sid, parts, diagnose=False, state=None, required=()):
                 "tool-images",
             ):
                 kind = "其他"
-            issues[f"{origin}原文（{kind}）{problem}"].append(f"{required[raw]}/{ref}")
+            issues[f"{origin}原文（{kind}）与当前分支不符"].append(
+                f"{required[raw]}/{ref}"
+            )
             continue
         if not options:
             if not diagnose:
@@ -501,11 +523,16 @@ def map_refs(db, sid, parts, diagnose=False, state=None, required=()):
             issues[reason].append(ref)
             continue
         if pair:
+            pos = options[0]
             if pos in paired[cid]:
                 issues["同一工具消息被重复引用"].append(ref)
             paired[cid][pos] = raw
-        candidates[raw] = (ref, options)
-        by_seq[seq] = raw
+        if extra:
+            # Archived rows are absent from the last input, not holes in its order.
+            detached[raw] = (ref, options)
+        else:
+            candidates[raw] = (ref, options)
+            by_seq[seq] = raw
         if n is not None:
             assigned.add(n)
             if n not in ledger:
@@ -521,12 +548,17 @@ def map_refs(db, sid, parts, diagnose=False, state=None, required=()):
             independent.update(found.values())
         elif cid not in (full, full.split("|", 1)[0]):
             raw = next(iter(found.values()))
-            issues["改写 ID 的工具配对不完整"].append(candidates[raw][0])
+            issues["改写 ID 的工具配对不完整"].append(
+                (candidates.get(raw) or detached[raw])[0]
+            )
     if state is not None:
         candidates, source_name = order_candidates(db, sid, state, by_seq, candidates)
-    matched, order_issues = match_order(candidates, parts, set())
+    candidates.update(detached)
+    matched, order_issues = match_order(candidates, parts, detached)
     if matched is None and independent:
-        matched, order_issues = match_order(candidates, parts, independent)
+        matched, order_issues = match_order(
+            candidates, parts, independent.union(detached)
+        )
     issues.update(order_issues)
     if issues:
         summary = "；".join(
