@@ -4,6 +4,7 @@ use super::*;
 use crate::message_record::{self, MessageRecord};
 use crate::storage::{Change, REFERENCE, Result, Storage};
 use billion_context::{Generation, MessageId, MsgRef};
+use rayon::prelude::*;
 use std::collections::HashSet;
 
 const CONTROL: u8 = 0;
@@ -94,7 +95,46 @@ pub(super) struct History {
 }
 
 impl History {
-    pub fn messages(&mut self, messages: &[Message], append: bool) -> Result<()> {
+    // Only fresh multi-page histories are independent. Edits need the old page
+    // boundaries, and a normal append shouldn't wake the worker pool.
+    fn import(&mut self, messages: &[Message]) -> Result<()> {
+        // Match Vec::push growth on cold reload, not an exact fill that doubles on the next append.
+        self.rows.reserve(messages.len().next_power_of_two());
+        messages
+            .par_iter()
+            .map(MessageRecord::new)
+            .collect_into_vec(&mut self.rows);
+        let pages = self
+            .rows
+            .par_chunks(PAGE_ROWS)
+            .zip(messages.par_chunks(PAGE_ROWS))
+            .enumerate()
+            .map(|(i, (rows, inputs))| {
+                let mut page = Change::default();
+                put_page(&mut page, MESSAGE, (i * PAGE_ROWS) as u64, rows)?;
+                let mut encoder = zstd::bulk::Compressor::new(1).map_err(err)?;
+                for (row, message) in rows.iter().zip(inputs) {
+                    page.blobs
+                        .push((row.hash, message_record::encode(message, &mut encoder)?));
+                }
+                Ok(page)
+            })
+            .collect::<Result<Vec<_>>>()?;
+        // Indexed collection preserves transcript order and a single commit.
+        self.message_pages
+            .extend((0..messages.len()).step_by(PAGE_ROWS));
+        self.pending.blobs.reserve(messages.len());
+        for page in pages {
+            self.pending.records.extend(page.records);
+            self.pending.blobs.extend(page.blobs);
+        }
+        Ok(())
+    }
+
+    fn messages(&mut self, messages: &[Message], append: bool) -> Result<()> {
+        if !append && self.rows.is_empty() && messages.len() > PAGE_ROWS {
+            return self.import(messages);
+        }
         let mut encoder = zstd::bulk::Compressor::new(1).map_err(err)?;
         let old_len = self.rows.len();
         let start = if append { old_len } else { 0 };

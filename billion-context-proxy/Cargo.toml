@@ -22,6 +22,7 @@ async-stream = "0.3"
 percent-encoding = "2"
 sha2 = { version = "0.11", default-features = false }
 hex = "0.4"
+rayon = "1.12"
 redb = "2.6.3"
 zstd = { version = "0.13", default-features = false }
 billion-context = { version = "0.7.0", path = "../billion-context", features = ["serde"] }

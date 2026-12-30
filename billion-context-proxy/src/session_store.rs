@@ -6058,12 +6058,17 @@ mod tests {
         let mut messages: Vec<_> = (0..270)
             .map(|i| Message::text(format!("id{i}"), Role::User, format!("body {i}")))
             .collect();
-        // The first entry uses the original singleton format; the rest span several pages.
-        store.prepare("s", 200_000, &messages[..1], 1, None).await;
+        // Import several pages in parallel, then append a singleton in the old format.
+        store
+            .prepare("s", 200_000, &messages[..269], 538, None)
+            .await;
         store.prepare("s", 200_000, &messages, 540, None).await;
         drop(store);
 
         let store = Store::with_dir(dir.clone()).await;
+        let guard = store.lock_session("s").await.unwrap();
+        assert_eq!(guard.as_ref().unwrap().last_messages, messages);
+        drop(guard);
         messages[32] = Message::text("changed", Role::User, "replacement");
         messages.truncate(220);
         store.prepare("s", 200_000, &messages, 440, None).await;
