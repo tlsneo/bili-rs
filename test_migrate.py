@@ -58,6 +58,28 @@ class MigrationTest(unittest.TestCase):
 
         self.assertIn(key(old), keys)
         self.assertNotIn(key(old.replace(digest, "0" * 64)), keys)
+        # The TS proxy keeps just the text in the message, images in the sidecar.
+        item = {
+            "type": "function_call_output",
+            "call_id": "call",
+            "output": json.loads(old),
+        }
+        legacy = {
+            "role": "tool",
+            "contentType": "tool-result",
+            "toolName": "read",
+            "toolCallId": "call",
+            "text": "view",
+            "rawResponsesItem": item,
+        }
+        self.assertIn(migrate.legacy_key(legacy), keys)
+        self.assertIn(migrate.legacy_key(dict(legacy, text=old)), keys)
+        with self.assertRaises(migrate.Skip):
+            migrate.legacy_key(dict(legacy, text="changed"))
+        with self.assertRaises(migrate.Skip):
+            migrate.legacy_key(dict(legacy, toolCallId="other"))
+        item["output"] = json.loads(old.replace(digest, "0" * 64))
+        self.assertNotIn(migrate.legacy_key(legacy), keys)
         self.assertIn(
             key("view\n(tool image omitted: model does not support images)"), keys
         )

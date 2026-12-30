@@ -156,8 +156,11 @@ def keys(record, wire):
             elif kind == "ToolResult":
                 text = value["content"]
                 yield fingerprint(role, "tool-result", text, value["name"], cid)
-                for output in wire or ():
-                    yield fingerprint(role, "tool-result", output, value["name"], cid)
+                if wire:
+                    plain, images = wire
+                    yield fingerprint(role, "tool-result", plain, value["name"], cid)
+                    yield fingerprint(role, "tool-result", images, value["name"], cid)
+                    yield fingerprint(role, "tool-images", images, value["name"], cid)
                 if not text.strip():
                     yield fingerprint(
                         role, "tool-result", "(no tool output)", value["name"], cid
@@ -167,6 +170,30 @@ def keys(record, wire):
 def reasoning_key(item):
     # Responses can carry encrypted reasoning without any display text.
     return fingerprint("assistant", "signature", json.dumps(item, sort_keys=True))
+
+
+def legacy_key(msg):
+    kind = msg["contentType"]
+    item = msg.get("rawResponsesItem")
+    if kind == "reasoning" and item:
+        return reasoning_key(item)
+    text, call = msg["text"], msg.get("toolCallId")
+    if kind == "tool-result" and item and isinstance(item.get("output"), list):
+        output = item["output"]
+        if any(p["type"] == "input_image" for p in output):
+            # responsesToCoreWithToolImages strips the images from text, not from output.
+            plain = "\n".join(p["text"] for p in output if p["type"] == "input_text")
+            full = json.dumps(output, ensure_ascii=False, separators=(",", ":"))
+            if (
+                item.get("type")
+                not in ("function_call_output", "custom_tool_call_output")
+                or not call
+                or item.get("call_id") != call
+                or text not in (plain, full)
+            ):
+                raise Skip("含图工具结果与原始记录不一致")
+            kind, text = "tool-images", full
+    return fingerprint(msg["role"], kind, text, msg.get("toolName"), call)
 
 
 def tool_mismatch(msg, results):
@@ -269,16 +296,7 @@ def map_refs(db, sid, parts, diagnose=False):
         msg = json.loads(body)
         if msg["id"] != raw or raw in matched:
             raise Skip("旧消息 ID 重复或不一致")
-        if msg["contentType"] == "reasoning" and msg.get("rawResponsesItem"):
-            key = reasoning_key(msg["rawResponsesItem"])
-        else:
-            key = fingerprint(
-                msg["role"],
-                msg["contentType"],
-                msg["text"],
-                msg.get("toolName"),
-                msg.get("toolCallId"),
-            )
+        key = legacy_key(msg)
         options = positions.get(key, [])
         if raw in pinned:
             options = [pinned[raw]] if pinned[raw] in options else []
