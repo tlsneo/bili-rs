@@ -169,7 +169,29 @@ def reasoning_key(item):
     return fingerprint("assistant", "signature", json.dumps(item, sort_keys=True))
 
 
-def map_refs(db, sid, parts):
+def tool_mismatch(msg, results):
+    # Call IDs are diagnostic only: never bind a changed result by its call ID.
+    if not results:
+        return "找不到同调用的工具结果"
+    if len(results) > 1:
+        return "同调用有多个工具结果"
+    record = results[0]
+    tool = record["content"]["ToolResult"]
+    if not msg.get("toolName"):
+        return "旧工具结果缺工具名"
+    if msg["toolName"] != tool["name"]:
+        return "工具名不符"
+    if record["unrecoverable_payload"]:
+        return "含图工具结果不符"
+    old, current = msg["text"], tool["content"]
+    if old.strip() == current.strip():
+        return "工具结果首尾空白不同"
+    if old in current or current in old:
+        return "工具结果仅部分重合"
+    return "同调用工具结果正文不符"
+
+
+def map_refs(db, sid, parts, diagnose=False):
     ledger, blocked = {}, set()
     for raw, ref, n in db.execute(
         "SELECT raw_id, ref, ref_num FROM refs WHERE session_id=?", (sid,)
@@ -197,11 +219,16 @@ def map_refs(db, sid, parts):
     claimed = blocked.union(ledger.values())
     recovered = {}
     positions = defaultdict(list)
+    results, issues = defaultdict(list), defaultdict(list)
     pinned = {}
     for i, (raw, record, wire) in enumerate(parts):
         if raw in pinned:
             raise Skip("Pi 消息 ID 重复")
         pinned[raw] = i
+        if diagnose and "ToolResult" in record["content"]:
+            call = record["content"]["ToolResult"]["call_id"]
+            for cid in {call, call.split("|", 1)[0]}:
+                results[cid].append(record)
         for key in keys(record, wire):
             positions[key].append(i)
 
@@ -222,16 +249,21 @@ def map_refs(db, sid, parts):
         if n is None:
             if ref != "BLOCKED" or raw not in blocked:
                 raise Skip("受保护消息与账本不一致")
-        elif (
-            type(n) is not int
-            or not 1 <= n <= 9_999_999
-            or ref != f"m{n:05d}"
-            or n in dead
-            or (n <= len(refs) and refs[n - 1] is not None)
-            or (n in ledger and ledger[n] != raw)
-            or (n not in ledger and raw in claimed)
-        ):
-            raise Skip("消息引用与账本不一致")
+        elif type(n) is not int or not 1 <= n <= 9_999_999 or ref != f"m{n:05d}":
+            raise Skip("消息引用与账本不一致：编号格式无效")
+        else:
+            conflict = None
+            if n in dead:
+                conflict = "编号已失效"
+            elif n <= len(refs) and refs[n - 1] is not None:
+                conflict = "编号重复"
+            elif n in ledger and ledger[n] != raw:
+                conflict = "编号已指向其他消息"
+            elif n not in ledger and raw in claimed:
+                conflict = "消息另有编号或受保护"
+            if conflict:
+                detail = f"：{ref}，{conflict}" if diagnose else ""
+                raise Skip("消息引用与账本不一致" + detail)
         if not body or hashlib.sha256(body).hexdigest() != digest:
             raise Skip("旧消息正文缺失或校验失败")
         msg = json.loads(body)
@@ -254,7 +286,18 @@ def map_refs(db, sid, parts):
             raise Skip("当前 Pi 分支缺少消息 ID")
         j = bisect_right(options, previous)
         if j == len(options):
-            raise Skip("Pi 消息内容或顺序不匹配")
+            if not diagnose:
+                raise Skip("Pi 消息内容或顺序不匹配")
+            if options:
+                reason = "消息顺序冲突"
+            elif key in positions:
+                reason = "正文与 Pi ID 指向不同消息"
+            elif msg["contentType"] == "tool-result":
+                reason = tool_mismatch(msg, results.get(msg.get("toolCallId")))
+            else:
+                reason = "正文不符"
+            issues[reason].append(ref)
+            continue
         previous = matched[raw] = options[j]
         if n is not None:
             if n not in ledger:
@@ -264,6 +307,12 @@ def map_refs(db, sid, parts):
                     refs.extend([None] * (n - len(refs)))
             refs[n - 1] = previous
         candidates.append((raw, options))
+    if issues:
+        summary = "；".join(
+            f"{reason} {len(items)} 条，首个 {items[0]}"
+            for reason, items in issues.items()
+        )
+        raise Skip(f"Pi 消息内容或顺序不匹配：{summary}")
     if recovered:
         ids = set(recovered.values())
         names = {f"m{n:05d}" for n in recovered}
@@ -368,7 +417,7 @@ def convert_blocks(db, sid, positions, messages):
     return blocks
 
 
-def convert(db, sid, target, path, project):
+def convert(db, sid, target, path, project, diagnose=False):
     before = path.stat()
     parts = json.loads(project([str(path), target]))
     after = path.stat()
@@ -378,7 +427,7 @@ def convert(db, sid, target, path, project):
         or before.st_mtime_ns != after.st_mtime_ns
     ):
         raise Skip("Pi 文件变化、格式不支持或当前分支为空")
-    refs, positions = map_refs(db, sid, parts)
+    refs, positions = map_refs(db, sid, parts, diagnose)
     messages = [part[1] for part in parts]
     blocks = convert_blocks(db, sid, positions, messages)
     last, block, run, stats, state = db.execute(
@@ -440,6 +489,16 @@ def migrate(db, args):
     if not sessions:
         raise ValueError("旧库中没有 Pi 会话")
     targets = Counter(alias or sid for sid, alias, _ in sessions)
+    if args.session:
+        wanted = set(args.session)
+        missing = wanted.difference(targets)
+        if missing:
+            raise ValueError(f"旧库未找到 Pi 会话：{sorted(missing)!r}")
+        sessions = [
+            (sid, alias, count)
+            for sid, alias, count in sessions
+            if (alias or sid) in wanted
+        ]
     engine = os.getenv("BILI_RS_BIN") or REPO / "target/release/billion-context-proxy"
     if b"pi-import" not in subprocess.check_output([engine, "--help"]):
         raise ValueError("请先编译支持 pi-import 的新版 Rust 引擎")
@@ -449,9 +508,13 @@ def migrate(db, args):
         / "pi-node/current/bin/node"
     )
     counts, skipped, tiers = Counter(), Counter(), Counter()
-    total = db.execute(
-        "SELECT COUNT(*) FROM blocks JOIN sessions USING(session_id) WHERE namespace='pi' AND active=1"
-    ).fetchone()[0]
+    active = {
+        sid: db.execute(
+            "SELECT COUNT(*) FROM blocks WHERE session_id=? AND active=1", (sid,)
+        ).fetchone()[0]
+        for sid, _, _ in sessions
+    }
+    total = sum(active.values())
     print(
         f"旧库：{len(sessions)} 个 Pi 会话，{total} 个活跃块；无效 Pi 文件头：{invalid}",
         flush=True,
@@ -474,7 +537,9 @@ def migrate(db, args):
                     if not paths:
                         raise Skip("未找到 Pi 文件")
                     try:
-                        data = convert(db, sid, target, paths[0], project)
+                        data = convert(
+                            db, sid, target, paths[0], project, bool(args.session)
+                        )
                     except (
                         ValueError,
                         KeyError,
@@ -490,11 +555,13 @@ def migrate(db, args):
                         raise Skip(f"引擎校验失败：{status}")
                     tiers.update(b["tier"] for b in data["blocks"] if b["active"])
                     counts[status] += 1
+                    if args.session:
+                        print(f"{target!r}：{status}，活跃块 {active[sid]}", flush=True)
                     del data
                 except Skip as reason:
                     skipped[str(reason)] += 1
-                    if args.details:
-                        print(f"{target!r}：{reason}")
+                    if args.details or args.session:
+                        print(f"{target!r}：{reason}", flush=True)
     if args.dry_run:
         print(f"预检查通过：{counts['valid']}；未写入 redb")
     else:
@@ -504,8 +571,9 @@ def migrate(db, args):
     print(
         f"活跃块：{sum(tiers.values())}/{total}（T1 {tiers['T1']} / T2 {tiers['T2']} / T3 {tiers['T3']}）；跳过会话：{sum(skipped.values())}"
     )
-    for reason, n in skipped.most_common():
-        print(f"  {reason}：{n}")
+    if not args.session:
+        for reason, n in skipped.most_common():
+            print(f"  {reason}：{n}")
     return 2 if skipped else 0
 
 
@@ -528,6 +596,13 @@ def main():
         help="独立迁移目录",
     )
     parser.add_argument("--details", action="store_true", help="列出跳过的 Pi 会话 ID")
+    parser.add_argument(
+        "--session",
+        nargs="+",
+        action="extend",
+        metavar="ID",
+        help="只处理指定 Pi 会话并列出诊断结果",
+    )
     args = parser.parse_args()
     os.umask(0o077)
     try:

@@ -157,6 +157,18 @@ class MigrationTest(unittest.TestCase):
             return result.stdout
 
         self.assertIn("T3 1", run("--dry-run"))
+        db.execute("INSERT INTO sessions VALUES('other','pi',10,1,1,'{}','{}')")
+        db.commit()
+        self.assertIn("活跃块：1/1", run("--dry-run", "--session", "native"))
+        run("--session", "native", "unknown", code=1)
+        path.write_text(
+            original.replace("begin", "private").replace("continue", "changed")
+        )
+        report = run("--dry-run", "--session", "native", code=2)
+        self.assertIn("正文不符 2 条，首个 m00001", report)
+        self.assertNotIn("private", report)
+        path.write_text(original)
+        db.execute("DELETE FROM sessions WHERE session_id='other'")
         db.execute("DELETE FROM refs WHERE ref_num IN (1,3)")
         db.commit()
         self.assertIn("T3 1", run("--dry-run"))
