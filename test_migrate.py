@@ -250,6 +250,34 @@ class MigrationTest(unittest.TestCase):
             return result.stdout
 
         self.assertIn("T3 1", run("--dry-run"))
+        with self.projector() as project:
+
+            def convert():
+                return migrate.convert(db, "old", "native", path, project, True)
+
+            original_data = convert()
+            db.execute("UPDATE messages SET retired_at=7 WHERE seq=3")
+            self.assertEqual(convert(), original_data)
+            path.write_text(original.replace(json.dumps("保留原文"), '"changed"'))
+            with self.assertRaisesRegex(migrate.Skip, "退役.*不符.*b3/m00003"):
+                convert()
+            duplicate = dict(entries[2], id="extra", parentId="4")
+            path.write_text(original + "\n" + json.dumps(duplicate))
+            with self.assertRaisesRegex(migrate.Skip, "退役.*重复.*b3/m00003"):
+                convert()
+            path.write_text(original)
+            db.execute("INSERT INTO dead_refs VALUES('old',3)")
+            with self.assertRaisesRegex(migrate.Skip, "失效"):
+                convert()
+            db.execute("DELETE FROM dead_refs WHERE ref_num=3")
+            db.execute(
+                "UPDATE messages SET retired_at=NULL,ref=NULL,ref_num=NULL WHERE seq=3"
+            )
+            self.assertEqual(convert(), original_data)
+            db.execute("DELETE FROM messages WHERE seq=3")
+            with self.assertRaisesRegex(migrate.Skip, "缺少消息行.*b3/m00003"):
+                convert()
+            db.rollback()
         # The first text was journalled last but appears first on the Pi branch.
         db.execute("UPDATE messages SET seq=7 WHERE seq=1")
         db.execute(

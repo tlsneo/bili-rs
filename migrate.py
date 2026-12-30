@@ -289,9 +289,10 @@ def order_candidates(db, sid, state, by_seq, candidates):
         if order is not None and order != current:
             raise Skip("旧库 tailSeqs 与 lastPassIds 的消息顺序不一致")
         order, source = current, label
-    if order is not None:
-        candidates = {raw: candidates[raw] for raw in order}
-    return candidates, source
+    if order is None:
+        # Retired rows needed by a fold are fetched after the live scan.
+        order = (by_seq[i] for i in sorted(by_seq))
+    return {raw: candidates[raw] for raw in order}, source
 
 
 def match_order(candidates, parts, independent):
@@ -328,7 +329,34 @@ def match_order(candidates, parts, independent):
     return matched, conflicts
 
 
-def map_refs(db, sid, parts, diagnose=False, state=None):
+def message_rows(db, sid, required, by_raw, blocked, issues):
+    # Never restore unrelated branches. Only look up gaps in active folds,
+    # and only after preferring the current row for each stable ID.
+    missing = dict(required)
+    query = """
+        SELECT m.seq, m.msg_id, m.ref, m.ref_num, m.content_hash, c.bytes, m.retired_at
+        FROM messages m LEFT JOIN content c ON c.hash=m.content_hash
+        WHERE m.session_id=?
+    """
+    for row in db.execute(
+        query + " AND m.retired_at IS NULL AND m.ref IS NOT NULL ORDER BY m.seq", (sid,)
+    ):
+        missing.pop(row[1], None)
+        yield row
+    for raw, bid in missing.items():
+        rows = db.execute(query + " AND m.msg_id=?", (sid, raw)).fetchmany(2)
+        n = by_raw.get(raw)
+        label = f"{bid}/m{n:05d}" if n is not None else f"{bid}/无编号"
+        if len(rows) != 1:
+            problem = "旧库缺少消息行" if not rows else "旧库存在多条候选原文"
+            issues[problem].append(label)
+        elif n is None and raw not in blocked:
+            issues["摘要原文缺少账本编号"].append(label)
+        else:
+            yield rows[0]
+
+
+def map_refs(db, sid, parts, diagnose=False, state=None, required=()):
     aligned = state is not None and state.get("refLedgerAligned") is True
     ledger, by_raw, blocked = {}, {}, set()
     for raw, ref, n in db.execute(
@@ -376,15 +404,13 @@ def map_refs(db, sid, parts, diagnose=False, state=None):
     paired = defaultdict(dict)
     tool_bodies = None
     candidates, assigned, by_seq = {}, set(), {}
-    for seq, raw, ref, n, digest, body in db.execute(
-        """
-        SELECT m.seq, m.msg_id, m.ref, m.ref_num, m.content_hash, c.bytes FROM messages m
-        LEFT JOIN content c ON c.hash=m.content_hash
-        WHERE m.session_id=? AND m.retired_at IS NULL AND m.ref IS NOT NULL
-        ORDER BY m.seq
-    """,
-        (sid,),
+    for seq, raw, ref, n, digest, body, retired in message_rows(
+        db, sid, required, by_raw, blocked, issues
     ):
+        extra = retired is not None or ref is None
+        if ref is None and n is None:
+            n = by_raw.get(raw)
+            ref = f"m{n:05d}" if n is not None else "BLOCKED"
         # Protected tool exchanges may be inside an old fold, but own no number.
         if n is None:
             if ref != "BLOCKED" or raw not in blocked:
@@ -412,7 +438,8 @@ def map_refs(db, sid, parts, diagnose=False, state=None):
                 detail = f"：{ref}，{conflict}" if diagnose else ""
                 raise Skip("消息引用与账本不一致" + detail)
         if not body or hashlib.sha256(body).hexdigest() != digest:
-            raise Skip("旧消息正文缺失或校验失败")
+            detail = f"：{ref}" if diagnose else ""
+            raise Skip("旧消息正文缺失或校验失败" + detail)
         msg = json.loads(body)
         if msg["id"] != raw or raw in candidates:
             raise Skip("旧消息 ID 重复或不一致")
@@ -433,7 +460,24 @@ def map_refs(db, sid, parts, diagnose=False, state=None):
         if raw in pinned:
             options = [pinned[raw]] if pinned[raw] in options else []
         elif not re.fullmatch(r"h_[0-9a-f]{16}(?:_[0-9]+)?", raw):
-            raise Skip("当前 Pi 分支缺少消息 ID")
+            if not extra:
+                raise Skip("当前 Pi 分支缺少消息 ID")
+            options = []
+        if extra and (not options or options[0] != options[-1]):
+            origin = "退役" if retired is not None else "未编号"
+            problem = "在当前分支重复" if options else "与当前分支不符"
+            kind = key[1]
+            if kind not in (
+                "text",
+                "signature",
+                "reasoning",
+                "tool-result",
+                "tool-call",
+                "tool-images",
+            ):
+                kind = "其他"
+            issues[f"{origin}原文（{kind}）{problem}"].append(f"{required[raw]}/{ref}")
+            continue
         if not options:
             if not diagnose:
                 raise Skip("Pi 消息内容或顺序不匹配")
@@ -509,14 +553,7 @@ def map_refs(db, sid, parts, diagnose=False, state=None):
     return refs, matched, moved, by_raw
 
 
-def convert_blocks(db, sid, positions, messages, moved, by_raw):
-    rows = {
-        bid: (active, tier, payload)
-        for bid, active, tier, payload in db.execute(
-            "SELECT block_id, active, tier, payload_json FROM blocks WHERE session_id=? ORDER BY ord",
-            (sid,),
-        )
-    }
+def convert_blocks(rows, positions, messages, moved, by_raw):
     seen, blocks = set(), []
     recorded, owners = set(), set()
 
@@ -525,7 +562,7 @@ def convert_blocks(db, sid, positions, messages, moved, by_raw):
             raise Skip("压缩块缺失、重复或循环引用")
         seen.add(bid)
         active, tier, payload = rows[bid]
-        b = json.loads(payload)
+        b = payload if active else json.loads(payload)
         if (
             b["blockId"] != bid
             or not re.fullmatch(r"b[1-9]\d*", bid)
@@ -552,8 +589,15 @@ def convert_blocks(db, sid, positions, messages, moved, by_raw):
         # Older TS ranges sometimes also list a neighbour's tool pair in
         # effectiveMessageIds. Keep its direct owner only, never lose coverage.
         effective = set(b["effectiveMessageIds"])
-        if not covered or not covered <= effective or not effective.issubset(positions):
-            raise Skip("压缩块缺少可验证的原文")
+        if not covered:
+            raise Skip(f"{bid} 无直接原文或子块")
+        if not covered <= effective:
+            raise Skip(
+                f"{bid} 记录的覆盖范围缺少 {len(covered - effective)} 条直接或子块原文"
+            )
+        missing = effective.difference(positions)
+        if missing:
+            raise Skip(f"{bid} 缺少 {len(missing)} 条可验证的原文")
         if root:
             recorded.update(effective)
         ids = [
@@ -595,10 +639,10 @@ def convert_blocks(db, sid, positions, messages, moved, by_raw):
         if active:
             covered = visit(bid, True)
             if not owners.isdisjoint(covered):
-                raise Skip("多个活跃块直接覆盖同一消息")
+                raise Skip(f"{bid} 与其他活跃块重复覆盖 {len(owners & covered)} 条原文")
             owners.update(covered)
     if recorded != owners:
-        raise Skip("压缩块覆盖关系不完整")
+        raise Skip(f"压缩块覆盖关系不完整：{len(recorded - owners)} 条原文没有直接归属")
     return blocks
 
 
@@ -620,9 +664,21 @@ def convert(db, sid, target, path, project, diagnose=False):
         (sid,),
     ).fetchone()
     state = json.loads(state)
-    refs, positions, moved, by_raw = map_refs(db, sid, parts, diagnose, state)
+    rows, required = {}, {}
+    for bid, active, tier, payload in db.execute(
+        "SELECT block_id, active, tier, payload_json FROM blocks WHERE session_id=? ORDER BY ord",
+        (sid,),
+    ):
+        if active:
+            if not re.fullmatch(r"b[1-9]\d*", bid):
+                raise Skip("压缩块编号无效")
+            payload = json.loads(payload)
+            for raw in payload["effectiveMessageIds"]:
+                required[raw] = bid
+        rows[bid] = active, tier, payload
+    refs, positions, moved, by_raw = map_refs(db, sid, parts, diagnose, state, required)
     messages = [part[1] for part in parts]
-    blocks = convert_blocks(db, sid, positions, messages, moved, by_raw)
+    blocks = convert_blocks(rows, positions, messages, moved, by_raw)
     usage = json.loads(stats)
     kernel = state.get("stats", {})
     return {
