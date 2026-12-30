@@ -141,7 +141,7 @@ dependencies = [
 
 [[package]]
 name = "billion-context-proxy"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "async-stream",
  "axum",

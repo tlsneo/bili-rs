@@ -1,5 +1,10 @@
 # Changelog
 
+## Pi extension and proxy 0.2.3
+
+- Speed up first sync and reduce redb page waste by grouping new message indexes and references. Compress the latest replayable Pi view and compress new text archives when smaller. Existing rows are not rewritten on upgrade.
+- Reads 0.2.2 Rust data. Back up the sessions directory with the engine stopped before upgrading if you may need to downgrade: 0.2.2 cannot read the new packed records or `.zst` archives. No TypeScript database import or automatic history deletion.
+
 ## Pi extension and proxy 0.2.2
 
 - Show compressed ranges, decompressions, raw archive reads, active tiers and estimated folded tokens in the Pi footer. Retrying a successful archive read with the same tool call ID counts once.
