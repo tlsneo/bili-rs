@@ -402,6 +402,19 @@ class MigrationTest(unittest.TestCase):
             )
             with migrate.worker([engine, "pi-import", "--dry-run"]) as check:
                 self.assertEqual(check(partial), b"valid")
+                invalid = [
+                    dict(b, span=["m00002", "b8"]) for b in original_data["blocks"]
+                ]
+                report = check(
+                    dict(original_data, blocks=invalid, next_block=3, next_run=3)
+                ).decode()
+                self.assertIn("startRef: 3", report)
+                self.assertIn("b1=m00002", report)
+                self.assertIn("endRef: 3", report)
+                self.assertIn("b1=b8", report)
+                self.assertIn("next_block", report)
+                self.assertIn("next_run", report)
+                self.assertNotIn("保留摘要", report)
                 duplicate = dict(original_data, refs=[0, 1, 1, 2])
                 self.assertEqual(check(duplicate), b"duplicate Pi ref")
                 duplicate["aliases"] = {"m00002": "m00003"}

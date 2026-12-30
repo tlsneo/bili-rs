@@ -2,7 +2,7 @@
 use super::*;
 use crate::storage::{Op, Result};
 use billion_context::{MessageId, Stats};
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::io::{self, BufRead};
 
 #[derive(Deserialize)]
@@ -97,35 +97,67 @@ impl Import {
         state.blocks = self.blocks;
         let mut covered = HashSet::new();
         let mut known = HashSet::new();
+        // Report all failing fields in one pass, without logging transcript text.
+        let mut errors = BTreeMap::new();
+        let mut record = |field, example| errors.entry(field).or_insert((0usize, example)).0 += 1;
         for b in &state.blocks {
-            let Some((start, end)) = b.span else {
-                return Err("missing Pi span".into());
-            };
-            let valid = |boundary| match boundary {
-                Boundary::Message(r) => {
-                    state.refs.raw_of(r).is_some() && !state.dead_refs.contains(&r)
+            if let Some((start, end)) = b.span {
+                for (field, edge) in [("startRef", start), ("endRef", end)] {
+                    let valid = match edge {
+                        Boundary::Message(r) => {
+                            state.refs.raw_of(r).is_some() && !state.dead_refs.contains(&r)
+                        }
+                        Boundary::Block(id) => b.direct_blocks.contains(&id),
+                    };
+                    if !valid {
+                        record(field, format!("{}={edge}", b.id));
+                    }
                 }
-                Boundary::Block(id) => b.direct_blocks.contains(&id),
-            };
-            if !valid(start)
-                || !valid(end)
-                || b.id.number() >= state.next_block
-                || b.run == 0
-                || b.run >= state.next_run
-                || b.survived == u32::MAX
-                || b.expanded
-                || b.restored_inline
-                || b.summary.trim().is_empty()
-                || b.effective.is_empty()
-                || b.direct != b.effective
-                || b.direct_blocks.iter().any(|id| !known.contains(id))
-                || !known.insert(b.id)
-                || b.effective
-                    .iter()
-                    .any(|id| !ids.contains(id) || (b.active && !covered.insert(id)))
-            {
-                return Err("invalid Pi block".into());
+            } else {
+                record("missing span", b.id.to_string());
             }
+            if b.id.number() >= state.next_block {
+                record("next_block", format!("{} >= {}", b.id, state.next_block));
+            }
+            if b.run == 0 || b.run >= state.next_run {
+                record(
+                    "next_run",
+                    format!("{}=r{}, next={}", b.id, b.run, state.next_run),
+                );
+            }
+            if b.direct_blocks.iter().any(|id| !known.contains(id)) {
+                record("unknown child", b.id.to_string());
+            }
+            if !known.insert(b.id) {
+                record("duplicate block", b.id.to_string());
+            }
+            for (field, invalid) in [
+                ("survivedCount", b.survived == u32::MAX),
+                ("expanded", b.expanded),
+                ("restored_inline", b.restored_inline),
+                ("empty summary", b.summary.trim().is_empty()),
+                ("empty coverage", b.effective.is_empty()),
+                ("direct != effective", b.direct != b.effective),
+            ] {
+                if invalid {
+                    record(field, b.id.to_string());
+                }
+            }
+            for id in &b.effective {
+                if !ids.contains(id) {
+                    record("missing original", b.id.to_string());
+                } else if b.active && !covered.insert(id) {
+                    record("overlapping coverage", b.id.to_string());
+                }
+            }
+        }
+        if !errors.is_empty() {
+            let details = errors
+                .into_iter()
+                .map(|(field, (count, first))| format!("{field}: {count} (first {first})"))
+                .collect::<Vec<_>>()
+                .join("; ");
+            return Err(format!("invalid Pi block: {details}"));
         }
         let active = state.active_blocks().count();
         let turn = entry.session.fork().process_turn(TurnInput {
