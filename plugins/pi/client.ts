@@ -30,10 +30,19 @@ export class Client {
     this.agent.destroy();
   }
 
-  private send<T>(endpoint: string, body?: string): Promise<T> {
+  // A resumed session can hit Pi's compaction threshold before its first context event.
+  async hasSession(id: string) {
+    type Status = { ok: boolean; pluginAgent: string; conversationId: string };
+    const status = await this.send<Status>(`status?conversationId=${encodeURIComponent(id)}`, undefined, AbortSignal.timeout(5000))
+      .catch(() => undefined);
+    return status?.ok === true && status.pluginAgent === "pi" && status.conversationId === id;
+  }
+
+  private send<T>(endpoint: string, body?: string, signal?: AbortSignal): Promise<T> {
     return new Promise((resolve, reject) => {
       const req = request({
         agent: this.agent,
+        signal,
         socketPath: this.socketPath,
         method: body === undefined ? "GET" : "POST",
         path: `/__bili/plugin/${endpoint}`,

@@ -14,6 +14,7 @@ function notify(ctx: ExtensionContext, text: string, level: "error" | "info") {
 export default function bili(pi: ExtensionAPI) {
   const client = new Client();
   const project = projection(client);
+  const projected = new Set<string>();
   let ready = false;
 
   async function tool(ctx: ExtensionContext, name: string, args: unknown, toolCallId?: string) {
@@ -52,8 +53,23 @@ export default function bili(pi: ExtensionAPI) {
     ready = true;
   });
 
+  pi.on("session_before_compact", async ({ reason }, ctx) => {
+    if (!ready || (reason !== "threshold" && reason !== "overflow")) return;
+    // Non-HTTP bridges can own compaction themselves, even for a previously managed session.
+    const { baseUrl, provider } = ctx.model ?? {};
+    if (baseUrl && !/^https?:\/\//i.test(baseUrl)) {
+      if (!provider || !process.env.BILI_NON_HTTP_PROVIDERS?.split(",").some(p => p.trim() === provider)) return;
+    }
+    const id = ctx.sessionManager.getSessionId();
+    if (id && (projected.has(id) || await client.hasSession(id))) return { cancel: true };
+  });
+
   pi.on("context", async (event, ctx) => {
-    if (ready) return { messages: await project(ctx, event.messages) };
+    if (!ready) return;
+    const id = ctx.sessionManager.getSessionId();
+    const messages = await project(ctx, event.messages);
+    projected.add(id);
+    return { messages };
   });
 
   pi.on("message_end", async ({ message }, ctx) => {

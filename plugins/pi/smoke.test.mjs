@@ -38,10 +38,11 @@ test("Pi folds and unfolds the model view without editing its session", async t 
     const n = views.push(JSON.parse(body));
     const call = n === 2 ? ["compress", { content: `m00002–m00002 config\n${summary}` }]
       : n === 3 ? ["decompress", { blockId: "b1" }] : null;
+    // Cross Pi's automatic compaction threshold before the next process resumes.
     const delta = call ? {
       tool_calls: [{ index: 0, type: "function", id: `t${n}`,
         function: { name: call[0], arguments: JSON.stringify(call[1]) } }],
-    } : { content: n === 1 ? "RAW_MARKER " + "source text. ".repeat(500) : "finished" };
+    } : { content: n === 1 ? "RAW_MARKER " + "source text. ".repeat(11_000) : "finished" };
     res.writeHead(200, { "content-type": "text/event-stream" });
     const send = choice => res.write(`data: ${JSON.stringify({ id: `r${n}`, model: "mock", choices: [{ index: 0, ...choice }] })}\n\n`);
     send({ delta: { role: "assistant", ...delta } });
@@ -54,7 +55,7 @@ test("Pi folds and unfolds the model view without editing its session", async t 
   await promisify(execFile)("pi", ["install", import.meta.dirname], { cwd, env });
   writeFileSync(`${agent}/models.json`, JSON.stringify({ providers: { local: {
     baseUrl: `http://127.0.0.1:${server.address().port}/v1`, api: "openai-completions",
-    apiKey: "local", models: [{ id: "mock", contextWindow: 200000 }],
+    apiKey: "local", models: [{ id: "mock", contextWindow: 48_000 }],
   } } }));
   const session = `${cwd}/chat.jsonl`;
   for (const prompt of ["begin", "continue"]) {
@@ -64,6 +65,7 @@ test("Pi folds and unfolds the model view without editing its session", async t 
     const { stdout } = await run;
     if (prompt === "begin") assert.match(stdout, /RAW_MARKER/);
   }
+  assert.equal(views.length, 4, "Pi must not send a separate native compaction request");
   assert.ok(views[0].tools.some(t => t.function.name === "compress"));
   assert.match(JSON.stringify(views[1].messages), /m00002/);
   assert.match(JSON.stringify(views[2].messages), /\[b1\].*Oceanmark/);
