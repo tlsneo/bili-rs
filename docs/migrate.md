@@ -1,0 +1,60 @@
+# 迁移原版 Pi 会话到 bili-rs
+
+适用于原版 `billion-context` 的 **SQLite schema 12（已用 v0.1.219 验证）** 和同一台机器上的 **Pi JSONL v3**。目标是继续原会话，不是备份整座 SQLite 数据库。迁移不调用模型，不修改原会话，也不切换正在使用的 Rust 库。
+
+## 1. 先检查
+
+先退出使用旧库的 Pi 和代理，保留并备份整个旧会话目录（包括 SQLite 的 WAL 文件）和 Pi 的 `sessions` 目录。不要单独复制一个仍在写入的 `index.db`。不必删除旧插件或数据。
+
+在 bili-rs **源码仓库根目录**执行。需要 Python 3.9+（仅标准库）、Node.js 22.19+（推荐 24）、Pi CLI 和支持 `pi-import` 的 Rust 引擎。已验证 Pi 1.10.0 和 1.11.0。
+
+```sh
+cargo build --release --locked -p billion-context-proxy
+python3 migrate.py --dry-run
+```
+
+默认读 `~/.local/share/billion-context/sessions/index.db` 和 `~/.pi/agent/sessions/`，支持 `XDG_DATA_HOME`、`BILI_SESSIONS_DIR`（旧库父目录，即包含 `index.db` 的目录）及 `PI_CODING_AGENT_DIR`。若已把 `BILI_SESSIONS_DIR` 指向 Rust 库，请显式指定旧库：
+
+```sh
+python3 migrate.py --dry-run --details --db /path/to/index.db --pi-dir /path/to/pi/sessions
+```
+
+`--details` 列出跳过的 Session ID 和原因。找不到原文件、同一 ID 有多个副本、当前分支的消息对不上、摘要缺少原文时，跳过整个会话，不猜测对应关系。退出码 `0` 表示全部通过，`2` 表示有跳过，`1` 表示中止。发现不同的 egress 存储结构时会停止。
+
+## 2. 写入独立目录
+
+确认检查结果后去掉 `--dry-run`，其他参数保持一致：
+
+```sh
+python3 migrate.py
+```
+
+默认写到 `~/.local/share/bili-rs/migrated-sessions/pi/`，可用 `--output /path/to/empty-directory` 指定 `pi/` 的父目录。不要指向正在使用的 Rust 数据目录。逐会话提交、回读核对，每 100 个会话报告进度。中断后可用相同参数重跑：已导入的相同会话会复核，已变化或已继续对话的目标不会覆盖。若迁移期间源数据发生变化，请停止写入源库，换空目录重试。
+
+- 保留原 Session ID、当前分支、消息引用、活动 T1–T3 摘要和其依赖块、累计请求和 Token 计数。用 `retrieve_raw` 读取折叠的文字，用 `decompress` 展开。图片原件仍依赖 Pi JSONL，不要删除原文件。
+- 不导入无关的退役块、其他分支的压缩状态、旧插件归档文件或逐请求计费日志。旧的命中率、节省量、历史展开次数不能完整重建。首次同步前窗口大小是估计值。
+
+## 3. 用副本试一次
+
+先停用原版扩展，按[源码安装指南](install.md)安装新版插件。下面以默认数据目录为例，**复制**一个已通过检查、带活动摘要的 JSONL 到 Pi 会话目录之外，避免试聊追加到原会话。用独立 Socket，防止连上已运行的引擎：
+
+```sh
+trial=$(mktemp -d)
+cp /path/to/original.jsonl "$trial/test.jsonl" &&
+BILI_SESSIONS_DIR="$HOME/.local/share/bili-rs/migrated-sessions" \
+XDG_STATE_HOME="$trial" pi --session "$trial/test.jsonl"
+```
+
+输入 `/acp` 核对活动摘要，不需要发消息。试聊会正常调用模型，也会改变迁移库；如果只想试验，可在第 2 步用单独的 `--output` 创建测试库。退出后等该引擎空闲 5 分钟自动关闭。
+
+## 4. 确认后切换
+
+退出所有使用 bili-rs 的 Pi，等引擎停止。将以下设置加入平时启动 Pi 的 shell 环境（自定义 `--output` 时使用相同的绝对路径，**不要再加 `/pi`**）：
+
+```sh
+export BILI_SESSIONS_DIR="$HOME/.local/share/bili-rs/migrated-sessions"
+```
+
+回原项目执行 `pi --session 原会话ID`，或直接指定原 JSONL 的绝对路径。也可以 `pi -r` 选择旧会话。**不要 Fork**，它会创建新 ID。
+
+切换目录不是合并两个 Rust 库。要切回先前的 Rust 库，退出 Pi、等引擎停止，撤销上述环境设置后重启。如果改回原版，先停用 bili-rs 并恢复原版使用的环境变量。切换不会同步两边后来新增的压缩记录。

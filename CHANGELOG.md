@@ -1,5 +1,10 @@
 # Changelog
 
+## Pi extension and proxy 0.2.5
+
+- Add an explicit [offline Pi migration](docs/migrate.md) from legacy schema 12 SQLite plus Pi JSONL to a separate redb directory. Validate the current branch, active summaries, nested blocks and refs before import, then read back each committed session. No automatic migration.
+- Keep Pi folds and refs across context-window changes and serve folded originals from the session when no separate block archive exists.
+
 ## Pi extension and proxy 0.2.4
 
 - Speed up first sync by encoding new history pages in parallel before a single ordered, durable commit. Pi uses stable message IDs, so it no longer rebuilds a content-matching index every turn.

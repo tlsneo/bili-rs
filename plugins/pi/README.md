@@ -46,7 +46,7 @@ pi install ./plugins/pi
 - 模型通过 `compress` 提交范围和摘要。`search_context` 搜索活动摘要，`decompress` 从下一轮起展开指定块；只读归档原文用 `retrieve_raw`。大工具输出可用 `artifact_info`、`artifact_read`、`artifact_search` 查询。`acp_status` 和 `acp_cache` 分别查看压缩状态和模型报告的累计用量。
 - Socket 断开时，扩展尝试重连并重发同一操作。若仍失败，Pi 会报告扩展错误，可能继续使用未折叠的上下文。可在安装目录运行 `./bin/billion-context-proxy pi` 查看启动错误。
 
-默认 Socket 为 `~/.local/state/bili-rs/pi.sock`，数据在 `~/.local/share/bili-rs/sessions/pi/`，配置在 `~/.config/bili-rs/config.json`。支持 XDG 目录；`BILI_SESSIONS_DIR` 指定会话父目录，`BILI_CONFIG_FILE` 指定配置文件。修改配置后需重启 Rust 服务。不会导入原版数据库。
+默认 Socket 为 `~/.local/state/bili-rs/pi.sock`，数据在 `~/.local/share/bili-rs/sessions/pi/`，配置在 `~/.config/bili-rs/config.json`。支持 XDG 目录；`BILI_SESSIONS_DIR` 指定会话父目录，`BILI_CONFIG_FILE` 指定配置文件。修改配置后需重启 Rust 服务。不会自动导入原版数据库。需要保留旧摘要时，请使用源码仓库的[离线迁移脚本](https://github.com/tlsneo/bili-rs/blob/main/docs/migrate.md)。
 
 ## 本地验证
 

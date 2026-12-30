@@ -12,7 +12,7 @@ git --version
 cargo --version
 ```
 
-如果正在使用原版 `billion-context`，请先用 `pi config` 停用原版扩展，避免两个插件同时注册 `compress`。如果是通过 `pi install npm:billion-context` 安装的，也可以执行 `pi remove npm:billion-context`。**不用删除旧数据库**，新版不会导入或覆盖它。
+如果正在使用原版 `billion-context`，请先用 `pi config` 停用原版扩展，避免两个插件同时注册 `compress`。如果是通过 `pi install npm:billion-context` 安装的，也可以执行 `pi remove npm:billion-context`。**不用删除旧数据库**，新版不会自动导入或覆盖它。如需保留原版的压缩状态，请在继续旧会话前阅读[离线迁移指南](migrate.md)。
 
 ## 2. 首次安装
 
