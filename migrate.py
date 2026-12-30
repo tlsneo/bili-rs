@@ -329,8 +329,7 @@ def match_order(candidates, parts, independent):
 
 
 def message_rows(db, sid, required, by_raw, blocked, issues, resolve):
-    # Never restore unrelated branches. Only look up gaps in active folds,
-    # and only after preferring the current row for each stable ID.
+    # Prefer live rows; only look up gaps in active folds and their children.
     missing = dict(required)
     query = """
         SELECT m.seq, m.msg_id, m.ref, m.ref_num, m.content_hash, c.bytes, m.retired_at
@@ -602,9 +601,15 @@ def map_refs(db, sid, parts, diagnose=False, state=None, required=()):
     return refs, matched, moved, by_raw, duplicates
 
 
-def convert_blocks(rows, positions, messages, moved, by_raw, duplicates):
-    seen, blocks = set(), []
-    recorded, owners = set(), {}
+def load_blocks(db, sid):
+    rows = {
+        bid: (active, tier, payload, digest)
+        for bid, active, tier, payload, digest in db.execute(
+            "SELECT block_id, active, tier, payload_json, covered_hash FROM blocks WHERE session_id=? ORDER BY ord",
+            (sid,),
+        )
+    }
+    seen, blocks, required = set(), [], {}
 
     def visit(bid, root):
         if not isinstance(bid, str) or not re.fullmatch(r"b[1-9]\d*", bid):
@@ -612,8 +617,8 @@ def convert_blocks(rows, positions, messages, moved, by_raw, duplicates):
         if bid in seen or bid not in rows:
             raise Skip(f"{bid} 压缩块缺失、重复或循环引用")
         seen.add(bid)
-        active, tier, payload = rows[bid]
-        b = payload if active else json.loads(payload)
+        active, tier, payload, digest = rows[bid]
+        b = json.loads(payload)
         if b.get("blockId") != bid:
             raise Skip(f"{bid} 的 blockId 与旧库不一致")
         if b.get("active") != active or bool(active) != root:
@@ -632,35 +637,57 @@ def convert_blocks(rows, positions, messages, moved, by_raw, duplicates):
         if b.get("retired"):
             raise Skip(f"{bid} 已隐藏（retired），不能作为可见摘要导入")
         for field in ("directMessageIds", "effectiveMessageIds", "directBlockIds"):
-            ids = b[field]
+            ids = b.get(field)
             if not isinstance(ids, list) or len(set(ids)) != len(ids):
                 raise Skip(f"{bid} 的 {field} 格式无效或重复")
-        covered = set(b["directMessageIds"])
+        # Match the legacy ingest.ts JSON.stringify field order and UTF-8 bytes.
+        coverage = {k: b[k] for k in ("effectiveMessageIds", "directMessageIds")}
+        encoded = json.dumps(coverage, ensure_ascii=False, separators=(",", ":"))
+        if hashlib.sha256(encoded.encode()).hexdigest() != digest:
+            raise Skip(f"{bid} 的 covered_hash 与覆盖清单不符")
+        if not b["effectiveMessageIds"]:
+            raise Skip(f"{bid} 的 effectiveMessageIds 为空")
         for child in b["directBlockIds"]:
-            nested = visit(child, False)
-            if not covered.isdisjoint(nested) or rows[child][1] > tier:
-                raise Skip("压缩块嵌套关系异常")
-            covered.update(nested)
-        # Older TS ranges sometimes also list a neighbour's tool pair in
-        # effectiveMessageIds. Keep its direct owner only, never lose coverage.
-        effective = set(b["effectiveMessageIds"])
-        if not covered:
-            raise Skip(f"{bid} 无直接原文或子块")
-        if not covered <= effective:
-            raise Skip(
-                f"{bid} 记录的覆盖范围缺少 {len(covered - effective)} 条直接或子块原文"
-            )
-        missing = effective.difference(positions)
-        if missing:
-            raise Skip(f"{bid} 缺少 {len(missing)} 条可验证的原文")
-        if root:
-            recorded.update(effective)
-        ids = [k for k in b["effectiveMessageIds"] if k in covered]
+            visit(child, False)
+            if rows[child][1] > tier:
+                raise Skip(f"{bid} 的子块 {child} 层级过高")
+        blocks.append(b)
+        for raw in b["effectiveMessageIds"]:
+            if root or raw not in required:
+                required[raw] = bid
+
+    for bid, (active, _, _, _) in rows.items():
+        if active:
+            visit(bid, True)
+    return blocks, required
+
+
+def convert_blocks(rows, positions, messages, moved, by_raw, duplicates):
+    claims = Counter(
+        raw for b in rows if b["active"] for raw in b["effectiveMessageIds"]
+    )
+    blocks, owners, lineage = [], {}, {}
+    for b in rows:
+        bid = b["blockId"]
+        ids = b["effectiveMessageIds"]
+        # TS prunes by the final effective list. A child's old coverage cannot
+        # widen its parent; direct ancestry only disambiguates overlapping roots.
+        direct = set(b["directMessageIds"])
+        for child in b["directBlockIds"]:
+            direct.update(lineage.pop(child))
+        if b["active"]:
+            ids = [raw for raw in ids if claims[raw] == 1 or raw in direct]
+            overlap = owners.keys() & set(ids)
+            if overlap:
+                raise Skip(f"{bid} 与其他活跃块重复覆盖 {len(overlap)} 条原文")
+            owners.update(dict.fromkeys(ids, bid))
+        else:
+            lineage[bid] = direct.intersection(ids)
         blocks.append(
             {
                 "id": bid,
                 "run": int(b["runId"][1:]),
-                "tier": f"T{tier}",
+                "tier": f"T{b['tier']}",
                 "topic": b.get("topic"),
                 "summary": b["summary"],
                 "direct": ids,
@@ -670,26 +697,16 @@ def convert_blocks(rows, positions, messages, moved, by_raw, duplicates):
                 "created_at": b["createdAt"],
                 "survived": b["survivedCount"],
                 "generation": b["generation"].capitalize(),
-                "active": root,
+                "active": bool(b["active"]),
                 "expanded": False,
                 "restored_inline": False,
                 "span": [b["startRef"], b["endRef"]],
                 "compress_call_id": b.get("compressCallId"),
             }
         )
-        return covered
-
-    for bid, (active, _, _) in rows.items():
-        if active:
-            covered = visit(bid, True)
-            if not covered.isdisjoint(owners):
-                raise Skip(
-                    f"{bid} 与其他活跃块重复覆盖 {len(owners.keys() & covered)} 条原文"
-                )
-            owners.update(dict.fromkeys(covered, bid))
 
     # Give the result to its call's fold, not to a second fold of the replay.
-    aliases, redundant = {}, set()
+    aliases, primary_by_alias = {}, {}
     for call, live, archived in duplicates:
         choices = [raw for raw in (live, archived) if raw in owners]
         if len(choices) == 2 and owners[live] != owners[archived]:
@@ -698,16 +715,20 @@ def convert_blocks(rows, positions, messages, moved, by_raw, duplicates):
             raise Skip(f"工具结果归属不明：m{by_raw[archived]:05d}")
         primary = min(choices, key=by_raw.get)
         alias = live if primary == archived else archived
-        redundant.add(alias)
+        primary_by_alias[alias] = primary
         aliases[f"m{by_raw[alias]:05d}"] = f"m{by_raw[primary]:05d}"
-    missing = recorded.difference(owners, redundant)
+    missing = claims.keys() - owners.keys() - primary_by_alias.keys()
     if missing:
         raise Skip(f"压缩块覆盖关系不完整：{len(missing)} 条原文没有直接归属")
     for b in blocks:
         original = b["effective"]
-        kept = [raw for raw in original if raw not in redundant]
+        if b["active"]:
+            kept = [raw for raw in original if raw not in primary_by_alias]
+        else:
+            # Lookup-only aliases cannot serve as Rust span boundaries.
+            kept = [primary_by_alias.get(raw, raw) for raw in original]
         if not kept:
-            raise Skip(f"{b['id']} 仅覆盖重复工具结果")
+            raise Skip(f"{b['id']} 没有独立覆盖的原文")
         span = b["span"]
         for i, edge in enumerate((min, max)):
             # Never restamp twice: old numbers can overlap the current ledger.
@@ -717,7 +738,9 @@ def convert_blocks(rows, positions, messages, moved, by_raw, duplicates):
                 n = edge(by_raw[k] for k in kept if k in by_raw)
                 span[i] = f"m{n:05d}"
         # SyncBlocks needs an original anchor even for a pure T2/T3 merge.
-        b["direct"] = b["effective"] = [messages[positions[k]]["id"] for k in kept]
+        b["direct"] = b["effective"] = list(
+            dict.fromkeys(messages[positions[k]]["id"] for k in kept)
+        )
     return blocks, aliases
 
 
@@ -739,18 +762,7 @@ def convert(db, sid, target, path, project, diagnose=False):
         (sid,),
     ).fetchone()
     state = json.loads(state)
-    rows, required = {}, {}
-    for bid, active, tier, payload in db.execute(
-        "SELECT block_id, active, tier, payload_json FROM blocks WHERE session_id=? ORDER BY ord",
-        (sid,),
-    ):
-        if active:
-            if not re.fullmatch(r"b[1-9]\d*", bid):
-                raise Skip("压缩块编号无效")
-            payload = json.loads(payload)
-            for raw in payload["effectiveMessageIds"]:
-                required[raw] = bid
-        rows[bid] = active, tier, payload
+    rows, required = load_blocks(db, sid)
     refs, positions, moved, by_raw, duplicates = map_refs(
         db, sid, parts, diagnose, state, required
     )

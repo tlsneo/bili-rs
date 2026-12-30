@@ -175,12 +175,10 @@ class MigrationTest(unittest.TestCase):
         self.assertEqual(refs, [0, 1, 2, 3, 2])
         self.assertEqual(duplicates, [(call, live, old)])
         messages = [dict(part[1], id=part[0]) for part in parts]
-        blocks = {}
+        blocks = []
         for i, ids in enumerate(([call, old], [live, f"h_{4:016x}"]), 1):
             bid = f"b{i}"
-            blocks[bid] = (
-                1,
-                1,
+            blocks.append(
                 {
                     "blockId": bid,
                     "runId": f"r{i}",
@@ -204,6 +202,35 @@ class MigrationTest(unittest.TestCase):
         self.assertEqual(aliases, {"m00005": "m00003"})
         self.assertEqual([b["effective"] for b in converted], [["2", "3"], ["4"]])
         self.assertEqual(converted[1]["span"], ["m00004", "m00004"])
+        # A child may still name a result whose old number is now lookup-only.
+        child = dict(
+            blocks[0],
+            blockId="b3",
+            active=False,
+            directMessageIds=[live],
+            effectiveMessageIds=[live],
+            startRef="m00005",
+            endRef="m00005",
+        )
+        parent = dict(blocks[0], directBlockIds=["b3"])
+        history, _ = migrate.convert_blocks(
+            [child, parent, blocks[1]], positions, messages, moved, by_raw, duplicates
+        )
+        self.assertEqual(history[0]["effective"], ["3"])
+        self.assertEqual(history[0]["span"], ["m00003", "m00003"])
+        # A neighbour can also list the call, but two direct owners are ambiguous.
+        blocks[1]["effectiveMessageIds"] = [call, *blocks[1]["directMessageIds"]]
+        self.assertEqual(
+            migrate.convert_blocks(
+                blocks, positions, messages, moved, by_raw, duplicates
+            ),
+            (converted, aliases),
+        )
+        blocks[1]["directMessageIds"] = blocks[1]["effectiveMessageIds"]
+        with self.assertRaisesRegex(migrate.Skip, "重复覆盖"):
+            migrate.convert_blocks(
+                blocks, positions, messages, moved, by_raw, duplicates
+            )
         db.execute("UPDATE messages SET retired_at=NULL WHERE ref_num=3")
         with self.assertRaises(migrate.Skip):
             match()
@@ -229,7 +256,7 @@ class MigrationTest(unittest.TestCase):
             CREATE TABLE refs(session_id,raw_id,ref,ref_num);
             CREATE TABLE dead_refs(session_id,ref_num);
             CREATE TABLE content(hash,bytes);
-            CREATE TABLE blocks(session_id,ord,block_id,active,tier,payload_json);
+            CREATE TABLE blocks(session_id,ord,block_id,active,tier,payload_json,covered_hash);
             INSERT INTO sessions VALUES('old','pi',10,4,4,'{"requests":8}','{}','{}');
             INSERT INTO conversations VALUES('pi','native','old');
             INSERT INTO refs VALUES('old','gone','m00002',2);
@@ -260,6 +287,14 @@ class MigrationTest(unittest.TestCase):
                 }
             )
             parent = str(n)
+
+        def coverage_hash(b):
+            encoded = json.dumps(
+                {k: b[k] for k in ("effectiveMessageIds", "directMessageIds")},
+                separators=(",", ":"),
+            )
+            return hashlib.sha256(encoded.encode()).hexdigest()
+
         for tier in range(1, 4):
             start = "m00003" if tier == 1 else f"b{tier - 1}"
             ids = ["h_0123456789abcdef"]
@@ -280,8 +315,15 @@ class MigrationTest(unittest.TestCase):
                 "directBlockIds": [] if tier == 1 else [start],
             }
             db.execute(
-                "INSERT INTO blocks VALUES('old',?,?,?,?,?)",
-                (tier, block["blockId"], block["active"], tier, json.dumps(block)),
+                "INSERT INTO blocks VALUES('old',?,?,?,?,?,?)",
+                (
+                    tier,
+                    block["blockId"],
+                    block["active"],
+                    tier,
+                    json.dumps(block),
+                    coverage_hash(block),
+                ),
             )
         db.commit()  # Keep the WAL open: ignoring it would miss the entire fixture.
         path = root / "session.jsonl"
@@ -329,12 +371,37 @@ class MigrationTest(unittest.TestCase):
                     with self.assertRaisesRegex(migrate.Skip, f"b3.*{key}"):
                         convert()
             db.rollback()
+            # A consumed child still records its old coverage. Only the parent's
+            # own effective list may hide original messages on the Pi branch.
+            parent = dict(
+                block,
+                startRef="m00004",
+                endRef="m00004",
+                directMessageIds=["4"],
+                effectiveMessageIds=["4"],
+            )
+            db.execute(
+                "UPDATE blocks SET payload_json=?, covered_hash=? WHERE block_id='b3'",
+                (json.dumps(parent), coverage_hash(parent)),
+            )
+            db.execute("UPDATE messages SET retired_at=7 WHERE seq=3")
+            partial = convert()
+            self.assertEqual(partial["blocks"][:2], original_data["blocks"][:2])
+            self.assertEqual(
+                partial["blocks"][2]["effective"], [partial["messages"][2]["id"]]
+            )
+            self.assertEqual(partial["refs"], original_data["refs"])
+            db.execute("UPDATE blocks SET covered_hash='bad' WHERE block_id='b3'")
+            with self.assertRaisesRegex(migrate.Skip, "b3.*covered_hash"):
+                convert()
+            db.rollback()
             # Two refs pointing to the same text are not a tool-result alias.
             engine = (
                 os.getenv("BILI_RS_BIN")
                 or migrate.REPO / "target/release/billion-context-proxy"
             )
             with migrate.worker([engine, "pi-import", "--dry-run"]) as check:
+                self.assertEqual(check(partial), b"valid")
                 duplicate = dict(original_data, refs=[0, 1, 1, 2])
                 self.assertEqual(check(duplicate), b"duplicate Pi ref")
                 duplicate["aliases"] = {"m00002": "m00003"}
