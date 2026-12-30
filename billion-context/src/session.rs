@@ -199,6 +199,7 @@ pub struct Session {
 }
 
 struct FoldPlan {
+    tier: Tier,
     direct: Vec<MessageId>,
     // Indices in state.blocks, in creation order; no repeated block lookups on large merges.
     absorb: Vec<usize>,
@@ -518,6 +519,20 @@ impl Session {
         applied
     }
 
+    /// A retry with two folded endpoints has no live anchors. Do not charge its
+    /// old payload against the batch size gate or create an empty replacement.
+    pub fn already_folded(&self, range: &RequestedRange) -> bool {
+        [range.start, range.end].into_iter().all(|boundary| {
+            let Boundary::Message(r) = boundary else {
+                return false;
+            };
+            self.state
+                .refs
+                .raw_of(r)
+                .is_some_and(|id| self.state.is_covered(id))
+        })
+    }
+
     fn apply_compression_inner(&mut self, req: CompressRequest) -> Applied {
         let mut blocks = Vec::new();
         let mut errors = Vec::new();
@@ -529,6 +544,12 @@ impl Session {
                 Ok((block, tokens)) => {
                     blocks.push(block);
                     tokens_compressed = tokens_compressed.saturating_add(tokens);
+                }
+                Err((RangeErrorKind::Consumed, _)) if self.already_folded(range) => {
+                    warnings.push(format!(
+                        "Skipped {}..{}: both endpoints are already folded; do not resend this range. Use acp_status for current ranges.",
+                        range.start, range.end
+                    ));
                 }
                 Err((kind, detail)) => errors.push(RangeError {
                     start: boundary_label(range.start),
@@ -574,159 +595,40 @@ impl Session {
         }
     }
 
-    fn message_range(&self, a: MsgRef, z: MsgRef) -> Result<FoldPlan, (RangeErrorKind, String)> {
-        for r in [a, z] {
-            if self.state.refs.raw_of(r).is_none() {
-                return Err((
-                    RangeErrorKind::UnknownRef,
-                    format!("{r} is not in this view"),
-                ));
-            }
+    // Never place an answer before a protected question, or cut a tool exchange in half.
+    fn protected_cut(&self, lo: usize, hi: usize) -> Option<usize> {
+        let slice = &self.last_shapes[lo..=hi];
+        let protected = |(id, _): &(MessageId, Shape)| {
+            self.state
+                .refs
+                .ref_of(id)
+                .is_some_and(|r| self.state.protected_refs.contains(&r))
+        };
+        let cut = slice.iter().position(protected)?;
+        let (before, after) = slice.split_at(cut);
+        if before.is_empty()
+            || !after
+                .iter()
+                .any(|m| !protected(m) && !matches!(m.1, Shape::Summary(_)))
+        {
+            return None;
         }
-        let (requested_start, requested_end) = (a.min(z), a.max(z));
-        let (start, end) = self.widen(requested_start, requested_end);
-        if start > end {
-            return Err((
-                RangeErrorKind::InvalidRef,
-                format!("{start} comes after {end}; a range must run forwards"),
-            ));
+        let partners: HashSet<_> = before
+            .iter()
+            .filter_map(|(_, shape)| match shape {
+                Shape::Call(c) | Shape::Result(c) => Some(c),
+                _ => None,
+            })
+            .collect();
+        if after.iter().any(
+            |(_, shape)| matches!(shape, Shape::Call(c) | Shape::Result(c) if partners.contains(c)),
+        ) {
+            return None;
         }
-        // A widened range covers more than the model asked for, and that must be
-        // visible: silently folding three extra messages the model never named is
-        // how a summary ends up describing work nobody chose to compress.
-        let widened = start != requested_start || end != requested_end;
-
-        // Where the protected zone begins inside this range, if it does.
-        //
-        // A protected message in the *interior* is a question the fold would answer
-        // from above: the summary anchor lands at the earliest covered position, so
-        // folding the suffix after it would file the summary before the question it
-        // summarises. Truncate at that boundary instead of carving a hole — the
-        // protected message and everything after it stay visible, and causality
-        // holds. A protected message at the *tail* (the advisory recent-zone brush
-        // this carve exists for) has nothing after it inside the range, so
-        // truncation is a no-op there and the plain carve stands.
-        let mut first_blocked: Option<u32> = None;
-        let mut foldable_after_blocked = 0usize;
-        for index in start.index()..=end.index() {
-            let Some(r) = MsgRef::new(index) else {
-                continue;
-            };
-            let Some(id) = self.state.refs.raw_of(r) else {
-                continue;
-            };
-            // Only the protected zone truncates. A media ref is blocked — the
-            // kernel could not recover its bytes — but that stays *advice*: a
-            // caller that wants to fold across a picture is allowed to, because
-            // refusing would make a multi-image transcript unfillable and the
-            // host may well have spilled those bytes itself.
-            let blocked_here = self.state.protected_refs.contains(&r);
-            if blocked_here && first_blocked.is_none() {
-                first_blocked = Some(index);
-            }
-            if first_blocked.is_some()
-                && !blocked_here
-                && !id.as_str().starts_with(crate::pipeline::nodes::SUMMARY_ID_PREFIX)
-            {
-                foldable_after_blocked += 1;
-            }
-        }
-        let mut cut = first_blocked.filter(|i| *i > start.index() && foldable_after_blocked > 0);
-        if let Some(at) = cut {
-            // Truncating must not strand a tool exchange across the cut: a kept call
-            // whose result is dropped is an unanswered `tool_call_id`, and a kept
-            // result whose call is dropped answers nothing. Either would be rejected
-            // by a strict provider, so the narrower range is not worth the risk —
-            // fall back to the plain carve.
-            let stranded = self.last_shapes.iter().any(|(id, shape)| {
-                let Some(r) = self.state.refs.ref_of(id) else {
-                    return false;
-                };
-                let idx = r.index();
-                if idx < start.index() || idx >= at {
-                    return false;
-                }
-                let partner = match shape {
-                    Shape::Call(call_id) | Shape::Result(call_id) => call_id,
-                    _ => return false,
-                };
-                self.last_shapes.iter().any(|(other_id, other_shape)| {
-                    if other_id == id {
-                        return false;
-                    }
-                    let same_key = match other_shape {
-                        Shape::Call(call_id) | Shape::Result(call_id) => call_id == partner,
-                        _ => false,
-                    };
-                    same_key
-                        && self
-                            .state
-                            .refs
-                            .ref_of(other_id)
-                            .is_some_and(|pr| pr.index() >= at && pr.index() <= end.index())
-                })
-            });
-            if stranded {
-                cut = None;
-            }
-        }
-        let covered_end = cut
-            .and_then(|c| c.checked_sub(1))
-            .and_then(MsgRef::new)
-            .unwrap_or(end);
-
-        // Collect the refs this range covers.
-        let covered = self.state.covered_ids();
-        let mut ids = Vec::new();
-        let mut blocked = 0usize;
-        for index in start.index()..=covered_end.index() {
-            let Some(r) = MsgRef::new(index) else {
-                continue;
-            };
-            let Some(id) = self.state.refs.raw_of(r) else {
-                continue;
-            };
-            if self.state.refs.is_blocked(id) {
-                blocked += 1;
-                continue;
-            }
-            // A rendered summary is synthetic: it exists only as this kernel's
-            // substitute for content an earlier block already owns. Folding one into
-            // a new block would bury a summary inside a summary, and the inner
-            // block's refs would then resolve through two layers of indirection to
-            // prose nobody can reach. Skip it; the block that owns it is named by
-            // its own boundary.
-            if id.as_str().starts_with(crate::pipeline::nodes::SUMMARY_ID_PREFIX) {
-                continue;
-            }
-            if covered.contains(id) {
-                return Err((
-                    RangeErrorKind::Consumed,
-                    format!("{start}-{end} overlaps content an active block already covers"),
-                ));
-            }
-            ids.push(id.clone());
-        }
-        if ids.is_empty() {
-            return Err((
-                RangeErrorKind::TooSmall,
-                format!("{start}-{end} holds no foldable message ({blocked} protected)"),
-            ));
-        }
-
-        Ok(FoldPlan {
-            direct: ids,
-            absorb: Vec::new(),
-            keep: Vec::new(),
-            span: if widened || cut.is_some() {
-                (Boundary::Message(start), Boundary::Message(covered_end))
-            } else {
-                (Boundary::Message(a), Boundary::Message(z))
-            },
-        })
+        Some(lo + cut - 1)
     }
 
-    fn block_range(&self, range: &RequestedRange) -> Result<FoldPlan, (RangeErrorKind, String)> {
+    fn fold_plan(&self, range: &RequestedRange) -> Result<FoldPlan, (RangeErrorKind, String)> {
         // Block ids reflect creation order, not transcript order. A cold Pi view
         // also carries summaries under original ids, so use the carrier metadata.
         let mut summaries = HashMap::new();
@@ -777,14 +679,29 @@ impl Session {
         let a = position(range.start)?;
         let z = position(range.end)?;
         let (mut lo, mut hi) = (a.min(z), a.max(z));
-        // Mixed b..m ranges can still end in the middle of a tool pair.
+        let mut span = (range.start, range.end);
+        let plain = matches!(span, (Boundary::Message(_), Boundary::Message(_)));
+        // Refs are stable names, not positions: folded and filtered originals can
+        // separate two consecutive messages in the last projection.
         for (boundary, i) in [(range.start, a), (range.end, z)] {
             if let Boundary::Message(r) = boundary {
                 let (start, end) = self.widen(r, r);
-                if i == lo {
+                if i == lo && start != r {
                     lo = position(Boundary::Message(start))?;
-                } else {
+                }
+                if i == hi && end != r {
                     hi = position(Boundary::Message(end))?;
+                }
+            }
+        }
+        if plain {
+            hi = self.protected_cut(lo, hi).unwrap_or(hi);
+            if (lo, hi) != (a.min(z), a.max(z)) {
+                if let (Some(start), Some(end)) = (
+                    self.state.refs.ref_of(&self.last_shapes[lo].0),
+                    self.state.refs.ref_of(&self.last_shapes[hi].0),
+                ) {
+                    span = (Boundary::Message(start), Boundary::Message(end));
                 }
             }
         }
@@ -804,11 +721,18 @@ impl Session {
                 nested.push(i);
             }
         }
-        let target = nested
-            .iter()
-            .map(|&i| self.state.blocks[i].tier)
-            .min()
-            .ok_or_else(|| (RangeErrorKind::Consumed, "no visible block in range".into()))?;
+        // Message refs can absorb visible T1 siblings but only explicit block refs promote.
+        let (target, tier) = if plain {
+            (Tier::T1, Tier::T1)
+        } else {
+            let target = nested
+                .iter()
+                .map(|&i| self.state.blocks[i].tier)
+                .min()
+                .ok_or_else(|| (RangeErrorKind::Consumed, "no visible block in range".into()))?;
+            let tier = if target == Tier::T1 { Tier::T2 } else { Tier::T3 };
+            (target, tier)
+        };
         let (absorb, keep) = nested
             .into_iter()
             .partition(|&i| self.state.blocks[i].tier == target);
@@ -818,7 +742,7 @@ impl Session {
                 let r = self.state.refs.ref_of(id)?;
                 (raw.contains_key(id)
                     && !self.unrecoverable.contains(id)
-                    && !self.state.protected_refs.contains(&r))
+                    && (plain || !self.state.protected_refs.contains(&r)))
                 .then(|| id.clone())
             })
             .collect();
@@ -826,11 +750,18 @@ impl Session {
         folded.extend(direct.iter().cloned());
         let withdrawn = crate::recommend::shape_withdrawals(&self.last_shapes, &folded);
         direct.retain(|id| !withdrawn.contains(id));
+        if plain && direct.is_empty() {
+            return Err((
+                RangeErrorKind::TooSmall,
+                "no new foldable messages in this view".into(),
+            ));
+        }
         Ok(FoldPlan {
+            tier,
             direct,
             absorb,
             keep,
-            span: (range.start, range.end),
+            span,
         })
     }
 
@@ -842,14 +773,12 @@ impl Session {
         warnings: &mut Vec<String>,
     ) -> Result<(BlockId, u32), (RangeErrorKind, String)> {
         let FoldPlan {
+            tier,
             direct,
             absorb,
             keep,
             mut span,
-        } = match (range.start, range.end) {
-            (Boundary::Message(a), Boundary::Message(z)) => self.message_range(a, z)?,
-            _ => self.block_range(range)?,
-        };
+        } = self.fold_plan(range)?;
         let summary_len = range.summary.chars().count();
         if summary_len < self.config.compress.min_summary_length {
             return Err((
@@ -870,11 +799,6 @@ impl Session {
             ));
         }
 
-        let tier = match absorb.first().map(|&i| self.state.blocks[i].tier) {
-            None => Tier::T1,
-            Some(Tier::T1) => Tier::T2,
-            Some(_) => Tier::T3,
-        };
         let mut tokens = direct
             .iter()
             .filter_map(|id| self.state.refs.ref_of(id))
@@ -1377,6 +1301,81 @@ mod tests {
     }
 
     #[test]
+    fn message_ranges_follow_the_visible_view_not_the_ref_interval() {
+        let mut cfg = Config::new(200_000);
+        cfg.preserve_recent_messages = 0;
+        cfg.preserve_recent_tokens = 0;
+        let mut s = Session::new(cfg).with_reconcile(false);
+        let msgs = conversation(5, 6_000);
+        let turn = |s: &mut Session| {
+            s.process_turn(TurnInput {
+                messages: &msgs,
+                token_count: 500,
+                render: RenderStrategy::None,
+                now: 1,
+            })
+        };
+        let m = |n| Boundary::Message(MsgRef::new(n).unwrap());
+        let fold = |s: &mut Session, start, end| {
+            s.apply_compression(CompressRequest {
+                call_id: None,
+                ranges: vec![RequestedRange {
+                    start,
+                    end,
+                    topic: None,
+                    summary: "The assistant verified the selected parts of the inspection.".into(),
+                }],
+                now: 2,
+            })
+        };
+        turn(&mut s);
+        let middle = fold(&mut s, m(4), m(4)).blocks[0];
+        for promote in [false, true] {
+            let mut branch = s.fork();
+            let b = Boundary::Block(middle);
+            if promote {
+                fold(&mut branch, b, b);
+            }
+            turn(&mut branch);
+            let applied = fold(&mut branch, m(3), m(5));
+            assert!(applied.is_ok(), "{applied:?}");
+            let block = branch.block(applied.blocks[0]).unwrap();
+            assert_eq!(block.tier, Tier::T1);
+            assert_eq!(block.direct, [msgs[2].id.clone(), msgs[4].id.clone()]);
+            assert_eq!(block.effective.len(), if promote { 2 } else { 3 });
+            assert_eq!(block.direct_blocks.contains(&middle), !promote);
+            assert_eq!(branch.retrieve(&[MsgRef::new(4).unwrap()]).len(), 1);
+        }
+
+        // A split merge owns m2 and m4, but its carrier precedes m3.
+        let first = fold(&mut s, m(2), m(2)).blocks[0];
+        let child = Boundary::Block(fold(&mut s, m(3), m(3)).blocks[0]);
+        let kept = fold(&mut s, child, child).blocks[0];
+        turn(&mut s);
+        let owner = fold(&mut s, Boundary::Block(first), Boundary::Block(middle)).blocks[0];
+        s.decompress(&[kept]);
+        let t = turn(&mut s);
+        let offer = t.ranges.iter().find(|r| r.start.index() == 3).unwrap();
+        assert_eq!((offer.end.index(), offer.count), (5, 2));
+        let applied = fold(
+            &mut s,
+            Boundary::Message(offer.start),
+            Boundary::Message(offer.end),
+        );
+        assert!(applied.is_ok(), "{applied:?}");
+        assert_eq!(
+            s.block(applied.blocks[0]).unwrap().effective,
+            [msgs[2].id.clone(), msgs[4].id.clone()]
+        );
+        assert_eq!(s.retrieve(&[MsgRef::new(4).unwrap()])[0].block, owner);
+        turn(&mut s);
+        let repeated = fold(&mut s, m(3), m(5));
+        assert!(repeated.is_ok() && repeated.blocks.is_empty());
+        assert_eq!(repeated.tokens_compressed, 0);
+        assert!(repeated.warnings[0].contains("do not resend"));
+    }
+
+    #[test]
     fn distillation_keeps_unrecoverable_media_and_its_tool_call_visible() {
         let messages = [
             Message::text("user", Role::User, "inspect the chart"),
@@ -1405,6 +1404,17 @@ mod tests {
             summary: "The user asked to inspect a chart. The graph is still visible.".into(),
         };
         turn(&mut s);
+        let mut plain = s.fork();
+        let m = |n| Boundary::Message(MsgRef::new(n).unwrap());
+        let folded = plain.apply_compression(CompressRequest {
+            ranges: vec![range(m(2), m(6))],
+            call_id: None,
+            now: 2,
+        });
+        assert_eq!(
+            plain.block(folded.blocks[0]).unwrap().direct,
+            [messages[1].id.clone(), messages[5].id.clone()]
+        );
         let parts = s.apply_compression(CompressRequest {
             ranges: [2, 6]
                 .map(|n| {
