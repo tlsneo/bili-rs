@@ -726,7 +726,7 @@ impl Store {
             config.nudge.growth_cap = step;
         }
         Session::new(config)
-            .with_estimator(Self::estimator_for())
+            .with_estimator(FnEstimator(crate::prune::estimate_tokens))
             .with_view_mode(billion_context::ViewMode::Send)
             .with_reconcile(true)
     }
@@ -920,27 +920,6 @@ impl Store {
         self.index.write().await.insert(key.to_owned(), meta);
         *slot = Some(entry);
         Ok(())
-    }
-
-    /// A stable, cheap token estimate matching the Node kernel's default:
-    /// CJK 1:1, other bytes ceil(len / 4).
-    fn estimator_for() -> FnEstimator<impl Fn(&str) -> u32 + Send + Sync + 'static> {
-        FnEstimator(|text: &str| {
-            let mut cjk = 0usize;
-            let mut other = 0usize;
-            for ch in text.chars() {
-                let code = ch as u32;
-                if (0x4E00..=0x9FFF).contains(&code)
-                    || (0x3040..=0x30FF).contains(&code)
-                    || (0xAC00..=0xD7AF).contains(&code)
-                {
-                    cjk += 1;
-                } else {
-                    other += 1;
-                }
-            }
-            (cjk + other.div_ceil(4)) as u32
-        })
     }
 
     async fn begin(
@@ -1207,7 +1186,7 @@ impl Store {
             key,
             entry,
             &input,
-            raw_input_estimate,
+            Some(raw_input_estimate),
             fixed_overhead_estimate,
             model,
             force_prune,
@@ -1222,7 +1201,7 @@ impl Store {
         key: &str,
         entry: &mut Entry,
         messages: &[Message],
-        raw_input_estimate: u32,
+        raw_input_estimate: Option<u32>,
         fixed_overhead_estimate: u32,
         model: Option<String>,
         force_prune: bool,
@@ -1241,6 +1220,13 @@ impl Store {
             .map(|artifacts| apply_existing_stubs(&mut view, artifacts, &self.prune_policy))
             .unwrap_or(0);
         let assembled_projection = estimate_messages_tokens(&view);
+        let raw_input_estimate = raw_input_estimate.unwrap_or_else(|| {
+            if reapplied == 0 {
+                assembled_projection
+            } else {
+                estimate_messages_tokens(messages)
+            }
+        });
         // Pi omits system and tool definitions. Carry only the gap from the last
         // prompt, not its whole token count: the active view may have shrunk.
         let pi = entry.protocol == "pi";
@@ -1317,9 +1303,13 @@ impl Store {
         let raw_messages = messages.to_vec();
         let pruned_ids = report.pruned_ids.clone();
         let report_for_return = report.clone();
-        let projection_after = estimate_messages_tokens(&view);
-        let effective_after = projection_after.saturating_add(fixed_overhead_estimate);
         let prune_succeeded = report.pruned_items > 0;
+        let projection_after = if prune_succeeded {
+            estimate_messages_tokens(&view)
+        } else {
+            assembled_projection
+        };
+        let effective_after = projection_after.saturating_add(fixed_overhead_estimate);
 
         if entry.nudge_pending && !entry.nudge_ignored_counted {
             entry.metrics.nudge_ignored += 1;

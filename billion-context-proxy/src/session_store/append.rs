@@ -70,7 +70,7 @@ impl Store {
             .unwrap_or_default()
             .saturating_add(estimate_messages_tokens(delta));
         let overhead = entry.fixed_overhead_estimate.unwrap_or_default();
-        self.project(key, entry, &messages, raw, overhead, None, false)
+        self.project(key, entry, &messages, Some(raw), overhead, None, false)
     }
 }
 

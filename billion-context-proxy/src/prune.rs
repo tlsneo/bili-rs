@@ -92,6 +92,9 @@ pub struct PruneReport {
 }
 
 pub fn estimate_tokens(text: &str) -> u32 {
+    if text.is_ascii() {
+        return text.len().div_ceil(4) as u32;
+    }
     let mut cjk = 0usize;
     let mut other = 0usize;
     for ch in text.chars() {

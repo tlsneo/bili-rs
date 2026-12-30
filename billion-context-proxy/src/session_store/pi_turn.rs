@@ -171,15 +171,9 @@ impl Store {
             entry.protocol = "pi".into();
             entry.history.source = ViewSource::Cursor;
             let input = entry.reconcile_history(messages);
-            self.project(
-                key,
-                entry,
-                &input,
-                estimate_messages_tokens(messages),
-                0,
-                Some(turn.model),
-                false,
-            )
+            let raw = matches!(input, std::borrow::Cow::Owned(_))
+                .then(|| estimate_messages_tokens(messages));
+            self.project(key, entry, &input, raw, 0, Some(turn.model), false)
         };
         let entry = guard.as_mut().unwrap();
         let bytes = projection(entry, &prepared, parent);
