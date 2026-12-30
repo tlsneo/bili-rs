@@ -6,6 +6,9 @@ use sha2::{Digest, Sha256};
 pub type Result<T> = std::result::Result<T, String>;
 pub type Hash = [u8; 32];
 
+/// Assigned message references have u32 ordinals and follow message rows.
+pub const REFERENCE: u8 = 2;
+
 pub struct Op {
     pub id: String,
     pub fingerprint: Hash,

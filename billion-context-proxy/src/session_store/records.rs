@@ -2,13 +2,12 @@
 //! edit, a position may change but a previously issued ref must never move.
 use super::*;
 use crate::message_record::{self, MessageRecord};
-use crate::storage::{Change, Result, Storage};
+use crate::storage::{Change, REFERENCE, Result, Storage};
 use billion_context::{Generation, MessageId, MsgRef};
 use std::collections::HashSet;
 
 const CONTROL: u8 = 0;
 const MESSAGE: u8 = 1;
-const REFERENCE: u8 = 2;
 const BLOCK: u8 = 3;
 const FLAGS: u8 = 4;
 const FOLDS: u8 = 5;

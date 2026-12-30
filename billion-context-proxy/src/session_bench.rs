@@ -225,6 +225,10 @@ async fn pi_import() {
                 stats.leaf_pages(),
                 stats.fragmented_bytes()
             );
+            assert!(
+                stats.leaf_pages() * 2 < table.len().unwrap(),
+                "Pi records are not sharing pages"
+            );
         }
         let store = Store::with_dir(dir.clone()).await;
         for (request, view) in requests.iter().zip(expected) {

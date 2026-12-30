@@ -9,7 +9,7 @@ use futures_util::future::BoxFuture;
 use redb::{Database, Durability, ReadableTable, TableDefinition};
 use tokio::sync::oneshot;
 
-use crate::storage::{Change, Commit, Hash, Result, Storage};
+use crate::storage::{Change, Commit, Hash, REFERENCE, Result, Storage};
 
 const SESSIONS: TableDefinition<&str, (u64, &[u8])> = TableDefinition::new("sessions");
 const RECORDS: TableDefinition<(&str, u8, u64), &[u8]> = TableDefinition::new("records");
@@ -189,6 +189,13 @@ fn write_batch(
                 continue;
             };
             sessions.insert(key, (next, change.meta.as_slice()))?;
+            // Before a large Pi view redb splits off one leaf per ascending insert.
+            // A temporary right edge beyond all u32 refs lets the small rows share leaves.
+            let edge = (key, REFERENCE, u64::MAX);
+            let writing_refs = change.records.iter().any(|r| r.0 == REFERENCE);
+            if writing_refs {
+                records.insert(edge, &[][..])?;
+            }
             for (kind, seq, bytes) in &change.records {
                 let id = (key, *kind, *seq);
                 if bytes.is_empty() {
@@ -196,6 +203,9 @@ fn write_batch(
                 } else {
                     records.insert(id, bytes.as_slice())?;
                 }
+            }
+            if writing_refs {
+                records.remove(edge)?;
             }
             for (hash, bytes) in &change.blobs {
                 if blobs.get(hash)?.is_none() {
