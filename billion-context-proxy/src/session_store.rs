@@ -2253,6 +2253,10 @@ impl Store {
                         // forgets it; the model-visible record stays the summary.
                         archive_fold_spans(artifacts.as_ref(), entry, key, &applied.blocks);
                         let mut text = tool::render_compress(&applied.blocks, &applied.errors);
+                        for warning in &applied.warnings {
+                            text.push_str(warning);
+                            text.push('\n');
+                        }
                         // The refusal has to name the repair it accepts, or the model
                         // rewrites the summary blind. `summaryMaxChars` is the only
                         // way to keep a summary that the session default is too small
@@ -3480,6 +3484,10 @@ fn archive_fold_spans(
         let Some(block) = entry.session.block(*block_id) else {
             continue;
         };
+        // Split distillations have holes; Pi reads their exact originals from redb.
+        if !block.direct_blocks.is_empty() {
+            continue;
+        }
         let Some((Boundary::Message(start), Boundary::Message(end))) = block.span else {
             continue;
         };

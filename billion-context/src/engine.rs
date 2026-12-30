@@ -117,6 +117,7 @@ impl Engine {
                 Some(previous) => Applied {
                     blocks: [previous.blocks, outcome.blocks].concat(),
                     errors: [previous.errors, outcome.errors].concat(),
+                    warnings: [previous.warnings, outcome.warnings].concat(),
                     tokens_compressed: previous
                         .tokens_compressed
                         .saturating_add(outcome.tokens_compressed),

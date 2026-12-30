@@ -143,7 +143,7 @@ impl Node for SyncBlocks {
             // stands in for nothing: the host replaced the surface, so the
             // block is history rather than a live summary. Retiring it here is
             // what keeps a stale carrier out of the next request.
-            if !block.direct.iter().any(|id| present.contains(id.base())) {
+            if !block.effective.iter().any(|id| present.contains(id.base())) {
                 block.active = false;
                 io.state.owners = None;
                 continue;

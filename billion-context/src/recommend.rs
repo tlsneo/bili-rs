@@ -21,13 +21,10 @@ use crate::config::Config;
 use crate::ids::{MessageId, MsgRef};
 use crate::message::{Content, Message, Role};
 use crate::pipeline::nodes::SUMMARY_HEADER;
+use crate::session::Shape;
 use crate::state::State;
 
 // ─── Message classification ───────────────────────────────────────────────────
-
-fn is_reasoning(m: &Message) -> bool {
-    matches!(m.content, Content::Reasoning(_))
-}
 
 fn is_tool_call(m: &Message) -> bool {
     m.role == Role::Assistant && matches!(m.content, Content::ToolCall { .. })
@@ -45,8 +42,8 @@ fn tool_call_id(m: &Message) -> Option<&str> {
 }
 
 /// Assistant output that can follow a reasoning run: prose or a call.
-fn is_assistant_act(m: &Message) -> bool {
-    m.role == Role::Assistant && matches!(m.content, Content::Text(_) | Content::ToolCall { .. })
+fn is_assistant_act(shape: &Shape) -> bool {
+    matches!(shape, Shape::Act | Shape::Call(_))
 }
 
 fn is_user(m: &Message) -> bool {
@@ -60,82 +57,29 @@ pub(crate) fn is_summary_carrier(m: &Message) -> bool {
 
 // ─── Turn groups ──────────────────────────────────────────────────────────────
 
-/// Atomic turn groups: a reasoning run, the assistant burst that follows it,
-/// and every tool-result paired to that burst's calls.
-///
-/// Providers that echo thinking back reject a rebuilt request whose call
-/// survived without its reasoning; every OpenAI-wire provider rejects a result
-/// whose call is gone. So a turn folds whole or not at all.
-///
-/// Grouping is adjacency-based and the groups are disjoint. Messages belonging
-/// to no turn (user, system, orphan reasoning, summaries) get no group — they
-/// carry no pairing constraint.
-pub(crate) fn turn_groups(messages: &[Message]) -> Vec<Vec<MessageId>> {
-    let mut result_id_by_call: HashMap<&str, &MessageId> = HashMap::new();
-    for m in messages {
-        if is_tool_result(m) {
-            if let Some(call_id) = tool_call_id(m) {
-                result_id_by_call.entry(call_id).or_insert(&m.id);
-            }
-        }
-    }
+/// Reasoning runs and their following assistant bursts. The pair pass below
+/// also withdraws the results of any calls we leave visible here.
+fn turn_groups(messages: &[(MessageId, Shape)]) -> Vec<&[(MessageId, Shape)]> {
+    let mut groups = Vec::new();
 
-    let mut grouped: HashSet<MessageId> = HashSet::new();
-    let mut groups: Vec<Vec<MessageId>> = Vec::new();
-
-    for i in 0..messages.len() {
-        let msg = &messages[i];
-        if grouped.contains(&msg.id) || !(is_reasoning(msg) || is_assistant_act(msg)) {
+    let mut i = 0;
+    while i < messages.len() {
+        if !matches!(messages[i].1, Shape::Reasoning) {
+            i += 1;
             continue;
         }
-
-        // Walk back to the head of the reasoning run that precedes this burst,
-        // or to the head of the burst itself when there is no reasoning.
-        let mut reasoning_start = i;
-        if is_reasoning(msg) {
-            while reasoning_start > 0 && is_reasoning(&messages[reasoning_start - 1]) {
-                reasoning_start -= 1;
-            }
-        } else {
-            let mut s = i;
-            while s > 0 && is_assistant_act(&messages[s - 1]) {
-                s -= 1;
-            }
-            reasoning_start = s;
-            while reasoning_start > 0 && is_reasoning(&messages[reasoning_start - 1]) {
-                reasoning_start -= 1;
-            }
+        let start = i;
+        while i < messages.len() && matches!(messages[i].1, Shape::Reasoning) {
+            i += 1;
         }
-
-        let mut burst_start = reasoning_start;
-        while burst_start < messages.len() && is_reasoning(&messages[burst_start]) {
-            burst_start += 1;
+        let mut has_call = false;
+        while i < messages.len() && is_assistant_act(&messages[i].1) {
+            has_call |= matches!(messages[i].1, Shape::Call(_));
+            i += 1;
         }
-        // Orphan reasoning with no companion burst: no pairing constraint.
-        if burst_start >= messages.len() || !is_assistant_act(&messages[burst_start]) {
-            continue;
+        if has_call {
+            groups.push(&messages[start..i]);
         }
-
-        let mut burst_end = burst_start;
-        while burst_end + 1 < messages.len() && is_assistant_act(&messages[burst_end + 1]) {
-            burst_end += 1;
-        }
-
-        let mut members: HashSet<MessageId> = HashSet::new();
-        for m in &messages[reasoning_start..=burst_end] {
-            members.insert(m.id.clone());
-            if is_tool_call(m) {
-                if let Some(call_id) = tool_call_id(m) {
-                    if let Some(result_id) = result_id_by_call.get(call_id) {
-                        members.insert((*result_id).clone());
-                    }
-                }
-            }
-        }
-        for id in &members {
-            grouped.insert(id.clone());
-        }
-        groups.push(members.into_iter().collect());
     }
     groups
 }
@@ -162,91 +106,57 @@ pub(crate) fn integrity_withdrawals(
     if !messages.iter().any(is_tool_call) {
         return HashSet::new();
     }
-    let mut remaining = folded.clone();
-    let mut withdrawn: HashSet<MessageId> = HashSet::new();
-    let mut handled_turns: HashSet<usize> = HashSet::new();
-    let mut handled_pairs: HashSet<String> = HashSet::new();
+    let shapes: Vec<_> = messages
+        .iter()
+        .map(|m| (m.id.clone(), Shape::of(m)))
+        .collect();
+    shape_withdrawals(&shapes, folded)
+}
 
-    let mut reasoning_ids: HashSet<&MessageId> = HashSet::new();
-    let mut call_ids: HashSet<&MessageId> = HashSet::new();
-    let mut call_id_by_message: HashMap<&MessageId, String> = HashMap::new();
-    let mut result_id_by_call: HashMap<String, &MessageId> = HashMap::new();
-    for m in messages {
-        if is_reasoning(m) {
-            reasoning_ids.insert(&m.id);
-        }
-        if is_tool_call(m) {
-            call_ids.insert(&m.id);
-            if let Some(call_id) = tool_call_id(m) {
-                call_id_by_message.insert(&m.id, call_id.to_string());
+// A delayed compress has only the shapes of the last projection, not the bodies.
+pub(crate) fn shape_withdrawals(
+    messages: &[(MessageId, Shape)],
+    folded: &HashSet<MessageId>,
+) -> HashSet<MessageId> {
+    let mut calls = Vec::new();
+    let mut results = HashMap::new();
+    for (id, shape) in messages {
+        match shape {
+            Shape::Call(call) => calls.push((id, call)),
+            Shape::Result(call) => {
+                results.entry(call).or_insert(id);
             }
-        }
-        if is_tool_result(m) {
-            if let Some(call_id) = tool_call_id(m) {
-                result_id_by_call
-                    .entry(call_id.to_string())
-                    .or_insert(&m.id);
-            }
+            _ => {}
         }
     }
-
-    let groups = if reasoning_ids.is_empty() {
-        Vec::new()
-    } else {
-        turn_groups(messages)
-    };
+    let groups = turn_groups(messages);
+    let mut withdrawn = HashSet::new();
     loop {
-        let mut changed = false;
+        let before = withdrawn.len();
 
-        for (g, group) in groups.iter().enumerate() {
-            if handled_turns.contains(&g) {
+        for &(id, call) in &calls {
+            let Some(&result) = results.get(call) else {
                 continue;
-            }
-            let fold_has_reasoning = group
-                .iter()
-                .any(|id| remaining.contains(id) && reasoning_ids.contains(id));
-            if !fold_has_reasoning {
-                continue;
-            }
-            let kept_has_call = group
-                .iter()
-                .any(|id| !remaining.contains(id) && call_ids.contains(id));
-            if !kept_has_call {
-                continue;
-            }
-            handled_turns.insert(g);
-            for id in group {
-                remaining.remove(id);
+            };
+            let inside = |id: &MessageId| folded.contains(id) && !withdrawn.contains(id);
+            if inside(id) != inside(result) {
                 withdrawn.insert(id.clone());
+                withdrawn.insert(result.clone());
             }
-            changed = true;
         }
-
-        for m in messages {
-            if !call_ids.contains(&m.id) {
-                continue;
+        for group in &groups {
+            let inside = |id: &MessageId| folded.contains(id) && !withdrawn.contains(id);
+            if group
+                .iter()
+                .any(|(id, s)| matches!(s, Shape::Reasoning) && inside(id))
+                && group
+                    .iter()
+                    .any(|(id, s)| matches!(s, Shape::Call(_)) && !inside(id))
+            {
+                withdrawn.extend(group.iter().map(|(id, _)| id.clone()));
             }
-            let Some(call_id) = call_id_by_message.get(&m.id) else {
-                continue;
-            };
-            if handled_pairs.contains(call_id) {
-                continue;
-            }
-            let Some(result_id) = result_id_by_call.get(call_id) else {
-                continue;
-            };
-            if remaining.contains(&m.id) == remaining.contains(*result_id) {
-                continue;
-            }
-            handled_pairs.insert(call_id.clone());
-            remaining.remove(&m.id);
-            remaining.remove(*result_id);
-            withdrawn.insert(m.id.clone());
-            withdrawn.insert((*result_id).clone());
-            changed = true;
         }
-
-        if !changed {
+        if before == withdrawn.len() {
             break;
         }
     }
@@ -392,4 +302,3 @@ pub(crate) fn span_owns_foldable(
     }
     false
 }
-

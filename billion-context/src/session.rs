@@ -63,7 +63,7 @@ pub struct RequestedRange {
 ///
 /// The tier a fold produces is a property of what it folds, not a choice the
 /// caller makes — folding plain messages yields a tier-1 block, and folding
-/// blocks yields one tier above the highest block absorbed (capped at 3). Asking
+/// blocks promotes the lowest visible tier in the range (capped at 3). Asking
 /// the caller for it invited exactly one class of bug: a host that guessed,
 /// and wrote blocks into the wrong tier.
 #[derive(Clone, Debug)]
@@ -84,6 +84,7 @@ pub struct CompressRequest {
 pub struct Applied {
     pub blocks: Vec<BlockId>,
     pub errors: Vec<RangeError>,
+    pub warnings: Vec<String>,
     pub tokens_compressed: u32,
     /// True when at least one range landed and at least one did not.
     pub partial: bool,
@@ -165,11 +166,21 @@ pub struct Session {
     /// answer that — they say nothing about which message answers which, and after
     /// a prune a ref index is not a message index either.
     last_shapes: Vec<(MessageId, Shape)>,
+    // Distillation can span raw messages the model never explicitly named.
+    unrecoverable: HashSet<MessageId>,
     /// Who rewrites the transcript when a block covers a span. See [`ViewMode`].
     view: ViewMode,
     /// Whether to re-identify a resent original by content. See
     /// [`PipelineContext::reconcile`].
     reconcile: bool,
+}
+
+struct FoldPlan {
+    direct: Vec<MessageId>,
+    // Indices in state.blocks, in creation order; no repeated block lookups on large merges.
+    absorb: Vec<usize>,
+    keep: Vec<usize>,
+    span: (Boundary, Boundary),
 }
 
 /// What a message is, for the purpose of keeping pairs whole.
@@ -178,7 +189,8 @@ pub struct Session {
 /// range can legitimately start on the result of a call and end on a call whose
 /// result is one message further on — both are requests the provider rejects.
 #[derive(Clone, Debug)]
-enum Shape {
+pub(crate) enum Shape {
+    Summary(BlockId),
     /// Assistant tool call, carrying the id its result will answer.
     Call(Arc<str>),
     /// Tool result, carrying the id it answers.
@@ -191,7 +203,10 @@ enum Shape {
 }
 
 impl Shape {
-    fn of(message: &Message) -> Self {
+    pub(crate) fn of(message: &Message) -> Self {
+        if let Some(id) = message.summary_of_block {
+            return Self::Summary(id);
+        }
         match &message.content {
             Content::ToolCall { call_id, .. } => Self::Call(call_id.clone()),
             Content::ToolResult { call_id, .. } => Self::Result(call_id.clone()),
@@ -203,7 +218,8 @@ impl Shape {
 }
 
 impl Session {
-    pub fn new(config: Config) -> Self {        Self {
+    pub fn new(config: Config) -> Self {
+        Self {
             config,
             policy: Arc::new(DefaultPolicy),
             estimator: Arc::new(CharsPerToken4),
@@ -211,6 +227,7 @@ impl Session {
             state: State::new(),
             last_view: HashMap::new(),
             last_shapes: Vec::new(),
+            unrecoverable: HashSet::new(),
             view: ViewMode::default(),
             reconcile: true,
         }
@@ -263,6 +280,7 @@ impl Session {
             state: self.state.clone(),
             last_view: self.last_view.clone(),
             last_shapes: self.last_shapes.clone(),
+            unrecoverable: self.unrecoverable.clone(),
             view: self.view,
             reconcile: self.reconcile,
         }
@@ -352,9 +370,15 @@ impl Session {
         } else {
             self.last_view.clear();
         }
+        self.unrecoverable.clear();
         self.last_shapes = messages
             .iter()
-            .map(|m| (m.id.clone(), Shape::of(m)))
+            .map(|m| {
+                if m.has_unrecoverable_payload() {
+                    self.unrecoverable.insert(m.id.clone());
+                }
+                (m.id.clone(), Shape::of(m))
+            })
             .collect();
     }
 
@@ -412,10 +436,11 @@ impl Session {
     fn apply_compression_inner(&mut self, req: CompressRequest) -> Applied {
         let mut blocks = Vec::new();
         let mut errors = Vec::new();
+        let mut warnings = Vec::new();
         let mut tokens_compressed = 0u32;
 
         for range in req.ranges.iter() {
-            match self.apply_one(range, req.now, req.call_id.as_deref()) {
+            match self.apply_one(range, req.now, req.call_id.as_deref(), &mut warnings) {
                 Ok((block, tokens)) => {
                     blocks.push(block);
                     tokens_compressed = tokens_compressed.saturating_add(tokens);
@@ -457,37 +482,21 @@ impl Session {
             partial: !blocks.is_empty() && !errors.is_empty(),
             blocks,
             errors,
+            warnings,
             tokens_compressed,
         }
     }
 
-    /// The tier a fold produces: a message-ref range folds into tier 1; a range
-    /// that names blocks folds one tier above the highest block it absorbs.
-    /// Capped at 3, which is the top of the pyramid.
-    fn derive_tier(&self, range: &RequestedRange) -> Tier {
-        let mut highest = 0u8;
-        for boundary in [&range.start, &range.end] {
-            if let Boundary::Block(id) = boundary {
-                if let Some(block) = self.state.blocks.iter().find(|b| &b.id == id) {
-                    highest = highest.max(block.tier as u8);
-                }
+    fn message_range(&self, a: MsgRef, z: MsgRef) -> Result<FoldPlan, (RangeErrorKind, String)> {
+        for r in [a, z] {
+            if self.state.refs.raw_of(r).is_none() {
+                return Err((
+                    RangeErrorKind::UnknownRef,
+                    format!("{r} is not in this view"),
+                ));
             }
         }
-        match highest {
-            0 => Tier::T1,
-            1 => Tier::T2,
-            _ => Tier::T3,
-        }
-    }
-
-    fn apply_one(
-        &mut self,
-        range: &RequestedRange,
-        now: Timestamp,
-        call_id: Option<&str>,
-    ) -> Result<(BlockId, u32), (RangeErrorKind, String)> {
-        let tier = self.derive_tier(range);
-        let (requested_start, requested_end) = self.resolve_span(range)?;
+        let (requested_start, requested_end) = (a.min(z), a.max(z));
         let (start, end) = self.widen(requested_start, requested_end);
         if start > end {
             return Err((
@@ -582,7 +591,6 @@ impl Session {
         // Collect the refs this range covers.
         let covered = self.state.covered_ids();
         let mut ids = Vec::new();
-        let mut tokens = 0u32;
         let mut blocked = 0usize;
         for index in start.index()..=covered_end.index() {
             let Some(r) = MsgRef::new(index) else {
@@ -604,13 +612,13 @@ impl Session {
             if id.as_str().starts_with(crate::pipeline::nodes::SUMMARY_ID_PREFIX) {
                 continue;
             }
-            ids.push(id.clone());
-            // What an active block already hides is not visible mass, so it
-            // cannot be what this fold saved: its summary is, added below.
-            if !covered.contains(id) {
-                tokens = tokens
-                    .saturating_add(self.state.token_snapshot.get(&r).copied().unwrap_or(0));
+            if covered.contains(id) {
+                return Err((
+                    RangeErrorKind::Consumed,
+                    format!("{start}-{end} overlaps content an active block already covers"),
+                ));
             }
+            ids.push(id.clone());
         }
         if ids.is_empty() {
             return Err((
@@ -619,41 +627,142 @@ impl Session {
             ));
         }
 
-        // A range that names a block absorbs it: the absorbed block's messages
-        // become this block's content, its summary counts as compressed too, and
-        // the block itself goes inactive. Without this a tier-2 or tier-3 summary
-        // could never be produced and the pyramid would be decoration.
-        let mut absorbed: Vec<BlockId> = Vec::new();
-        for boundary in [&range.start, &range.end] {
-            if let Boundary::Block(b) = boundary {
-                if !absorbed.contains(b) {
-                    absorbed.push(*b);
+        Ok(FoldPlan {
+            direct: ids,
+            absorb: Vec::new(),
+            keep: Vec::new(),
+            span: if widened || cut.is_some() {
+                (Boundary::Message(start), Boundary::Message(covered_end))
+            } else {
+                (Boundary::Message(a), Boundary::Message(z))
+            },
+        })
+    }
+
+    fn block_range(&self, range: &RequestedRange) -> Result<FoldPlan, (RangeErrorKind, String)> {
+        // Block ids reflect creation order, not transcript order. A cold Pi view
+        // also carries summaries under original ids, so use the carrier metadata.
+        let mut summaries = HashMap::new();
+        let mut raw = HashMap::new();
+        for (i, (id, shape)) in self.last_shapes.iter().enumerate() {
+            if let Shape::Summary(b) = shape {
+                summaries.insert(*b, i);
+            } else {
+                raw.insert(id, i);
+            }
+        }
+        let mut anchors = HashMap::new();
+        let mut folded = HashSet::new();
+        for block in self.state.active_blocks() {
+            // A full-log host (or a second fold before re-projection) may have
+            // only originals. Remove owned ids from the direct candidates.
+            for id in &block.effective {
+                if let Some(i) = raw.remove(id) {
+                    folded.insert(id.clone());
+                    let anchor = anchors.entry(block.id).or_insert(i);
+                    *anchor = (*anchor).min(i);
                 }
             }
         }
-        let absorbed_ids: HashSet<MessageId> = absorbed
-            .iter()
-            .filter_map(|b| self.state.block(*b))
-            .flat_map(|b| b.direct.iter().cloned())
-            .collect();
-
-        // Refuse to re-fold something an active block already owns — unless this
-        // range *is* that block, which is exactly what absorption means.
-        if ids
-            .iter()
-            .any(|id| covered.contains(id) && !absorbed_ids.contains(id))
-        {
-            return Err((
-                RangeErrorKind::Consumed,
-                format!("{start}-{end} overlaps content an active block already covers"),
-            ));
-        }
-        for b in &absorbed {
-            if let Some(block) = self.state.block(*b) {
-                tokens = tokens.saturating_add(self.estimator.count(&block.summary));
+        let position = |boundary| {
+            let index = match boundary {
+                Boundary::Message(r) => self.state.refs.raw_of(r).map(|id| raw.get(id)),
+                Boundary::Block(b) => self.state.block(b).map(|block| {
+                    if block.active {
+                        summaries.get(&b).or_else(|| anchors.get(&b))
+                    } else {
+                        None
+                    }
+                }),
+            };
+            match index {
+                None => Err((
+                    RangeErrorKind::UnknownRef,
+                    format!("{boundary} is not in this view"),
+                )),
+                Some(None) => Err((
+                    RangeErrorKind::Consumed,
+                    format!("{boundary} is no longer visible"),
+                )),
+                Some(Some(i)) => Ok(*i),
+            }
+        };
+        let a = position(range.start)?;
+        let z = position(range.end)?;
+        let (mut lo, mut hi) = (a.min(z), a.max(z));
+        // Mixed b..m ranges can still end in the middle of a tool pair.
+        for (boundary, i) in [(range.start, a), (range.end, z)] {
+            if let Boundary::Message(r) = boundary {
+                let (start, end) = self.widen(r, r);
+                if i == lo {
+                    lo = position(Boundary::Message(start))?;
+                } else {
+                    hi = position(Boundary::Message(end))?;
+                }
             }
         }
+        let mut nested = Vec::new();
+        for (i, block) in self
+            .state
+            .blocks
+            .iter()
+            .enumerate()
+            .filter(|(_, b)| b.active)
+        {
+            if [summaries.get(&block.id), anchors.get(&block.id)]
+                .into_iter()
+                .flatten()
+                .any(|p| (lo..=hi).contains(p))
+            {
+                nested.push(i);
+            }
+        }
+        let target = nested
+            .iter()
+            .map(|&i| self.state.blocks[i].tier)
+            .min()
+            .ok_or_else(|| (RangeErrorKind::Consumed, "no visible block in range".into()))?;
+        let (absorb, keep) = nested
+            .into_iter()
+            .partition(|&i| self.state.blocks[i].tier == target);
+        let mut direct: Vec<_> = self.last_shapes[lo..=hi]
+            .iter()
+            .filter_map(|(id, _)| {
+                let r = self.state.refs.ref_of(id)?;
+                (raw.contains_key(id)
+                    && !self.unrecoverable.contains(id)
+                    && !self.state.protected_refs.contains(&r))
+                .then(|| id.clone())
+            })
+            .collect();
+        // Check the post-merge view, including coverage that already existed.
+        folded.extend(direct.iter().cloned());
+        let withdrawn = crate::recommend::shape_withdrawals(&self.last_shapes, &folded);
+        direct.retain(|id| !withdrawn.contains(id));
+        Ok(FoldPlan {
+            direct,
+            absorb,
+            keep,
+            span: (range.start, range.end),
+        })
+    }
 
+    fn apply_one(
+        &mut self,
+        range: &RequestedRange,
+        now: Timestamp,
+        call_id: Option<&str>,
+        warnings: &mut Vec<String>,
+    ) -> Result<(BlockId, u32), (RangeErrorKind, String)> {
+        let FoldPlan {
+            direct,
+            absorb,
+            keep,
+            mut span,
+        } = match (range.start, range.end) {
+            (Boundary::Message(a), Boundary::Message(z)) => self.message_range(a, z)?,
+            _ => self.block_range(range)?,
+        };
         let summary_len = range.summary.chars().count();
         if summary_len < self.config.compress.min_summary_length {
             return Err((
@@ -674,15 +783,50 @@ impl Session {
             ));
         }
 
+        let tier = match absorb.first().map(|&i| self.state.blocks[i].tier) {
+            None => Tier::T1,
+            Some(Tier::T1) => Tier::T2,
+            Some(_) => Tier::T3,
+        };
+        let mut tokens = direct
+            .iter()
+            .filter_map(|id| self.state.refs.ref_of(id))
+            .filter_map(|r| self.state.token_snapshot.get(&r).copied())
+            .fold(0u32, u32::saturating_add);
+        let mut effective = direct.clone();
+        let mut direct_blocks = Vec::with_capacity(absorb.len());
+        for &i in &absorb {
+            let block = &self.state.blocks[i];
+            direct_blocks.push(block.id);
+            effective.extend_from_slice(&block.effective);
+            tokens = tokens.saturating_add(self.estimator.count(&block.summary));
+        }
         let Some(id) = self.state.allocate_block() else {
             return Err((RangeErrorKind::Capacity, "block id space exhausted".into()));
         };
         let run = self.state.allocate_run();
+        if !keep.is_empty() {
+            let kept = keep
+                .iter()
+                .map(|&i| {
+                    let b = &self.state.blocks[i];
+                    format!("{} (tier {})", b.id, b.tier as u8)
+                })
+                .collect::<Vec<_>>()
+                .join(", ");
+            warnings.push(format!(
+                "Auto-split at tier boundary: {kept} inside {}..{} stayed active and was not re-covered.",
+                range.start, range.end
+            ));
+            if let Some((first, last)) = self.coverage_bounds(&effective) {
+                span = (Boundary::Message(first), Boundary::Message(last));
+            }
+        }
 
         // Index what this block is about to swallow, before the ids move into
         // it. `prune` never sees these messages again, so this is the only
         // point where the fingerprint mapping is known to be correct.
-        for id in &ids {
+        for id in &direct {
             if let Some(fingerprint) = self.last_view.get(id) {
                 self.state.content_index.insert(*fingerprint, id.clone());
             }
@@ -694,9 +838,9 @@ impl Session {
             tier,
             topic: range.topic.clone(),
             summary: range.summary.clone(),
-            direct: ids.clone(),
-            effective: ids,
-            direct_blocks: absorbed.clone(),
+            direct,
+            effective,
+            direct_blocks,
             compressed_tokens: tokens,
             created_at: now,
             survived: 0,
@@ -704,19 +848,13 @@ impl Session {
             active: true,
             expanded: false,
             restored_inline: false,
-            span: Some(if widened || cut.is_some() {
-                (Boundary::Message(start), Boundary::Message(covered_end))
-            } else {
-                (range.start, range.end)
-            }),
+            span: Some(span),
             compress_call_id: call_id.map(str::to_owned),
         };
         self.state.owners = None;
         self.state.blocks.push(block);
-        for b in &absorbed {
-            if let Some(block) = self.state.blocks.iter_mut().find(|x| &x.id == b) {
-                block.active = false;
-            }
+        for i in absorb {
+            self.state.blocks[i].active = false;
         }
         Ok((id, tokens))
     }
@@ -805,93 +943,29 @@ impl Session {
         (start, end)
     }
 
-    /// Turn a requested boundary pair into a concrete ref span, expanding block
-    /// boundaries to the span they cover.
-    fn resolve_span(
-        &self,
-        range: &RequestedRange,
-    ) -> Result<(MsgRef, MsgRef), (RangeErrorKind, String)> {
-        let start = self.resolve_one(range.start, true)?;
-        let end = self.resolve_one(range.end, false)?;
-        // A model that names its endpoints backwards means the same range as one
-        // that does not. Rejecting it teaches nothing and costs the model its whole
-        // attempt; swapping is what the reference kernel does.
-        Ok(if start > end { (end, start) } else { (start, end) })
+    fn coverage_bounds(&self, ids: &[MessageId]) -> Option<(MsgRef, MsgRef)> {
+        let mut refs = ids.iter().filter_map(|id| self.state.refs.ref_of(id));
+        let first = refs.next()?;
+        Some(refs.fold((first, first), |(lo, hi), r| (lo.min(r), hi.max(r))))
     }
 
-    fn resolve_one(
-        &self,
-        boundary: Boundary,
-        first: bool,
-    ) -> Result<MsgRef, (RangeErrorKind, String)> {
-        match boundary {
-            Boundary::Message(r) => {
-                if self.state.refs.raw_of(r).is_none() {
-                    return Err((
-                        RangeErrorKind::UnknownRef,
-                        format!("{r} is not in this view"),
-                    ));
-                }
-                Ok(r)
-            }
-            Boundary::Block(b) => {
-                let (start, end) = self.message_span_of(b)?;
-                Ok(if first { start } else { end })
-            }
-        }
-    }
-
-    /// The message refs a block covers, following nested block boundaries down
-    /// to the messages underneath. A block folded from `b3..b4` declares that
-    /// span, so reaching the messages takes one more hop per tier.
+    /// The outermost original refs. A distillation may have holes owned by other tiers.
     pub fn message_span_of(
         &self,
         block: BlockId,
     ) -> Result<(MsgRef, MsgRef), (RangeErrorKind, String)> {
-        self.span_at(block, 0)
-    }
-
-    fn span_at(
-        &self,
-        block: BlockId,
-        depth: u8,
-    ) -> Result<(MsgRef, MsgRef), (RangeErrorKind, String)> {
-        // A block whose span names itself would otherwise recurse forever.
-        if depth > 32 {
-            return Err((
+        let found = self.state.block(block).ok_or_else(|| {
+            (
                 RangeErrorKind::UnknownRef,
-                format!("{block} nests too deeply to expand"),
-            ));
-        }
-        let found = self
-            .state
-            .block(block)
-            .ok_or_else(|| (RangeErrorKind::UnknownRef, format!("{block} is not a known block")))?;
-        let Some((start, end)) = found.span else {
-            return Err((
+                format!("{block} is not a known block"),
+            )
+        })?;
+        self.coverage_bounds(&found.effective).ok_or_else(|| {
+            (
                 RangeErrorKind::UnknownRef,
                 format!("{block} has no ref span to expand"),
-            ));
-        };
-        Ok((
-            self.end_of(start, true, depth)?,
-            self.end_of(end, false, depth)?,
-        ))
-    }
-
-    fn end_of(
-        &self,
-        boundary: Boundary,
-        first: bool,
-        depth: u8,
-    ) -> Result<MsgRef, (RangeErrorKind, String)> {
-        match boundary {
-            Boundary::Message(r) => Ok(r),
-            Boundary::Block(id) => {
-                let (start, end) = self.span_at(id, depth + 1)?;
-                Ok(if first { start } else { end })
-            }
-        }
+            )
+        })
     }
 
     // -- retrieval ---------------------------------------------------------
@@ -900,17 +974,18 @@ impl Session {
     /// [`Retrieval`].
     pub fn retrieve(&self, refs: &[MsgRef]) -> Vec<Retrieval> {
         let mut out = Vec::new();
+        let wanted: HashSet<_> = refs
+            .iter()
+            .filter_map(|r| self.state.refs.raw_of(*r))
+            .collect();
         for block in self.state.active_blocks() {
-            let Ok((start, end)) = self.message_span_of(block.id) else {
-                continue;
-            };
-            if refs.iter().any(|r| *r >= start && *r <= end) {
+            if block.effective.iter().any(|id| wanted.contains(id)) {
                 out.push(Retrieval {
                     block: block.id,
                     tier: block.tier,
                     topic: block.topic.clone(),
                     summary: block.summary.clone(),
-                    span: Some((start, end)),
+                    span: self.coverage_bounds(&block.effective),
                 });
             }
         }
@@ -1145,6 +1220,127 @@ mod tests {
         // Expanding a tier-3 block still reaches the original messages.
         let (start, end) = s.message_span_of(t3).unwrap();
         assert_eq!((start.index(), end.index()), (1, 8));
+    }
+
+    #[test]
+    fn distill_visible_siblings_without_recovering_a_higher_tier() {
+        let mut cfg = Config::new(200_000);
+        cfg.preserve_recent_messages = 0;
+        cfg.preserve_recent_tokens = 0;
+        let mut s = Session::new(cfg).with_estimator(CharsAsTokens);
+        let msgs = conversation(10, 500);
+        let turn = |s: &mut Session| {
+            s.process_turn(TurnInput {
+                messages: &msgs,
+                token_count: 500,
+                render: RenderStrategy::None,
+                now: 1,
+            })
+        };
+        let summary = "The user and assistant agreed on the storage layout and verification steps.";
+        let fold = |s: &mut Session, start, end| {
+            let applied = s.apply_compression(CompressRequest {
+                call_id: None,
+                ranges: vec![RequestedRange {
+                    start,
+                    end,
+                    topic: None,
+                    summary: summary.into(),
+                }],
+                now: 2,
+            });
+            assert!(applied.is_ok(), "{:?}", applied.errors);
+            applied.blocks[0]
+        };
+        let m = |n| Boundary::Message(MsgRef::new(n).unwrap());
+        let b = Boundary::Block;
+        turn(&mut s);
+        // Creation order differs from the displayed order. m5 is still raw.
+        let outside = fold(&mut s, m(9), m(9));
+        let middle = fold(&mut s, m(6), m(6));
+        let first = fold(&mut s, m(2), m(3));
+        let child = fold(&mut s, m(4), m(4));
+        let kept = fold(&mut s, b(child), b(child));
+        let last = fold(&mut s, m(7), m(8));
+        turn(&mut s);
+        for (a, z) in [(first, last), (last, first)] {
+            let mut s = s.fork();
+            let merged = fold(&mut s, b(a), b(z));
+            let block = s.block(merged).unwrap();
+            assert_eq!(block.tier, Tier::T2);
+            assert_eq!(block.direct_blocks, [middle, first, last]);
+            assert_eq!(block.compressed_tokens, (3 * summary.len() + 501) as u32);
+            assert_eq!(block.effective.len(), 6);
+            assert!(block.effective.contains(&msgs[4].id));
+            assert!(!block.effective.contains(&msgs[3].id));
+            assert_eq!(s.status().tiers, [1, 2, 0]);
+            assert_eq!(s.retrieve(&[MsgRef::new(4).unwrap()]).len(), 1);
+            let visible = turn(&mut s);
+            let carriers: Vec<_> = visible
+                .messages
+                .iter()
+                .filter_map(|m| m.summary_of_block)
+                .collect();
+            assert_eq!(carriers, [merged, kept, outside]);
+            let top = fold(&mut s, b(merged), b(kept));
+            assert_eq!(s.block(top).unwrap().tier, Tier::T3);
+            assert_eq!(s.decompress(&[top]).restored_messages, 7);
+            assert_eq!(s.status().tiers, [1, 0, 0]);
+        }
+    }
+
+    #[test]
+    fn distillation_keeps_unrecoverable_media_and_its_tool_call_visible() {
+        let messages = [
+            Message::text("user", Role::User, "inspect the chart"),
+            Message::text("a", Role::Assistant, "first section"),
+            Message::reasoning("why", Role::Assistant, "check chart"),
+            Message::tool_call("c", "read", "chart", "{}"),
+            Message::tool_result("r", "read", "chart", "graph").with_unrecoverable_payload(true),
+            Message::text("z", Role::Assistant, "second section"),
+        ];
+        let mut cfg = Config::new(200_000);
+        cfg.preserve_recent_messages = 0;
+        cfg.preserve_recent_tokens = 0;
+        let mut s = Session::new(cfg);
+        let turn = |s: &mut Session| {
+            s.process_turn(TurnInput {
+                messages: &messages,
+                token_count: 100,
+                render: RenderStrategy::None,
+                now: 1,
+            })
+        };
+        let range = |start, end| RequestedRange {
+            start,
+            end,
+            topic: None,
+            summary: "The user asked to inspect a chart. The graph is still visible.".into(),
+        };
+        turn(&mut s);
+        let parts = s.apply_compression(CompressRequest {
+            ranges: [2, 6]
+                .map(|n| {
+                    let m = Boundary::Message(MsgRef::new(n).unwrap());
+                    range(m, m)
+                })
+                .into(),
+            call_id: None,
+            now: 2,
+        });
+        turn(&mut s);
+        let merged = s.apply_compression(CompressRequest {
+            ranges: vec![range(
+                Boundary::Block(parts.blocks[0]),
+                Boundary::Block(parts.blocks[1]),
+            )],
+            call_id: None,
+            now: 3,
+        });
+        assert!(merged.is_ok());
+        assert!(s.block(merged.blocks[0]).unwrap().direct.is_empty());
+        let visible = turn(&mut s);
+        assert_eq!(visible.messages[2..], messages[2..5]);
     }
 
     fn session() -> Session {
