@@ -146,6 +146,99 @@ fn p95(samples: &[(Instant, Instant)]) -> Duration {
     times[(times.len() * 95).div_ceil(100) - 1]
 }
 
+// Unlike append(), the Pi path also commits the replayable view of the entire window.
+#[cfg(unix)]
+#[tokio::test]
+#[ignore = "release benchmark"]
+async fn pi_import() {
+    use redb::{ReadableTableMetadata, TableHandle};
+    use sha2::{Digest, Sha256};
+    use std::os::unix::fs::MetadataExt;
+
+    const CODE: &[u8] = include_bytes!("d1b_runner.rs");
+    for (sessions, count, size) in [(24, 200, 8192), (1, 10_000, 128)] {
+        let mut requests = Vec::new();
+        for s in 0..sessions {
+            let mut messages = Vec::new();
+            for i in 0..count {
+                let n = s * count + i;
+                let hash = Sha256::digest((n as u64).to_le_bytes());
+                let id = format!("{i}:0:{}", hex::encode(&hash[..12]));
+                messages.push(if i % 2 == 0 {
+                    Message::text(id, Role::User, format!("Review source excerpt {n}"))
+                } else {
+                    let start = n * 4093 % (CODE.len() - size);
+                    let code = String::from_utf8_lossy(&CODE[start..start + size]);
+                    Message::text(id, Role::Assistant, format!("Excerpt {n}: {code}"))
+                });
+            }
+            requests.push(
+                serde_json::to_vec(&json!({
+                    "conversationId": format!("19bcdef0-53a0-4999-87a3-{s:012}"),
+                    "operationId": "first", "contextLimit": 1_000_000,
+                    "model": "local", "messages": messages,
+                }))
+                .unwrap(),
+            );
+        }
+        let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let mut expected = Vec::new();
+        for (label, store) in [
+            ("no DB", Store::new()),
+            ("durable", Store::with_dir(dir.clone()).await),
+        ] {
+            let mut samples = Vec::new();
+            let mut views = Vec::new();
+            for request in &requests {
+                let start = Instant::now();
+                let turn = serde_json::from_slice(request).unwrap();
+                views.push(store.pi_turn(turn).await.unwrap().unwrap());
+                samples.push((start, Instant::now()));
+            }
+            let total = samples.last().unwrap().1 - samples[0].0;
+            let rate = (sessions * count) as f64 / total.as_secs_f64();
+            eprintln!("Pi {sessions} x {count}, {label}: total={total:?}, {rate:.0} messages/s");
+            if sessions > 1 {
+                eprintln!("per session P95={:?}", p95(&samples));
+            }
+            if expected.is_empty() {
+                expected = views;
+            } else {
+                assert!(views == expected, "persistence changed a Pi reply");
+            }
+        }
+        let path = dir.join("sessions.redb");
+        let allocated = path.metadata().unwrap().blocks() * 512;
+        {
+            let db = redb::Database::open(&path).unwrap();
+            let tx = db.begin_read().unwrap();
+            let handle = tx
+                .list_tables()
+                .unwrap()
+                .find(|t| t.name() == "records")
+                .unwrap();
+            let table = tx.open_untyped_table(handle).unwrap();
+            let stats = table.stats().unwrap();
+            eprintln!(
+                "allocated={allocated} B, records={}, leaves={}, fragmentation={} B",
+                table.len().unwrap(),
+                stats.leaf_pages(),
+                stats.fragmented_bytes()
+            );
+        }
+        let store = Store::with_dir(dir.clone()).await;
+        for (request, view) in requests.iter().zip(expected) {
+            let turn = serde_json::from_slice(request).unwrap();
+            assert!(
+                store.pi_turn(turn).await.unwrap().unwrap() == view,
+                "replay changed a Pi reply"
+            );
+        }
+        drop(store);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "release benchmark"]
 async fn durable_append() {
