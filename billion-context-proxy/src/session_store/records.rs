@@ -61,6 +61,7 @@ pub(super) struct History {
 
 impl History {
     pub fn messages(&mut self, messages: &[Message], append: bool) -> Result<()> {
+        let mut encoder = zstd::bulk::Compressor::new(1).map_err(err)?;
         let start = if append { self.rows.len() } else { 0 };
         for (i, message) in messages.iter().enumerate() {
             let pos = start + i;
@@ -71,7 +72,7 @@ impl History {
             put(&mut self.pending, MESSAGE, pos as u64, &row)?;
             self.pending
                 .blobs
-                .push((row.hash, message_record::encode(message)?));
+                .push((row.hash, message_record::encode(message, &mut encoder)?));
             if pos < self.rows.len() {
                 self.rows[pos] = row;
             } else {

@@ -51,8 +51,10 @@ impl MessageRecord {
     }
 }
 
-pub fn encode(message: &Message) -> Result<Vec<u8>> {
-    zstd::bulk::compress(payload(message).as_bytes(), 1).map_err(|e| e.to_string())
+pub fn encode(message: &Message, encoder: &mut zstd::bulk::Compressor<'_>) -> Result<Vec<u8>> {
+    encoder
+        .compress(payload(message).as_bytes())
+        .map_err(|e| e.to_string())
 }
 
 #[cfg(test)]
@@ -64,7 +66,7 @@ mod tests {
     fn shared_payload_round_trips_with_each_messages_metadata() {
         let text = r#"{ "path": "é [artifact a_123456]" }"#;
         let original = Message::text("m1", Role::User, text);
-        let blob = encode(&original).unwrap();
+        let blob = encode(&original, &mut zstd::bulk::Compressor::new(1).unwrap()).unwrap();
         let hash = MessageRecord::new(&original).hash;
         for message in [
             original,
