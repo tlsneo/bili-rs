@@ -158,6 +158,10 @@ pub(crate) fn integrity_withdrawals(
     messages: &[Message],
     folded: &HashSet<MessageId>,
 ) -> HashSet<MessageId> {
+    // Both invariants require a call. Prose alone needs no grouping or id sets.
+    if !messages.iter().any(is_tool_call) {
+        return HashSet::new();
+    }
     let mut remaining = folded.clone();
     let mut withdrawn: HashSet<MessageId> = HashSet::new();
     let mut handled_turns: HashSet<usize> = HashSet::new();
@@ -186,7 +190,11 @@ pub(crate) fn integrity_withdrawals(
         }
     }
 
-    let groups = turn_groups(messages);
+    let groups = if reasoning_ids.is_empty() {
+        Vec::new()
+    } else {
+        turn_groups(messages)
+    };
     loop {
         let mut changed = false;
 
@@ -272,48 +280,32 @@ pub(crate) fn protected_refs(
     let preserve_tokens = cfg.preserve_recent_tokens;
 
     let mut result: HashSet<MsgRef> = HashSet::new();
-    let mut visible: Vec<(MsgRef, u32)> = Vec::new();
+    let mut recent = 0;
+    let mut tokens = 0u32;
+    let mut has_calls = false;
 
-    for msg in messages {
+    // Both budgets start at the tail. Beyond them only kernel tools can add protection.
+    for msg in messages.iter().rev() {
+        has_calls |= is_tool_call(msg);
+        let in_tail = recent < preserve_n || tokens < preserve_tokens;
+        let always = msg
+            .content
+            .tool_name()
+            .is_some_and(|name| crate::config::ALWAYS_PROTECTED_TOOLS.contains(&name));
+        if !in_tail && !always {
+            continue;
+        }
         if is_summary_carrier(msg) || state.is_covered(&msg.id) {
             continue;
         }
         let Some(r) = state.refs.ref_of(&msg.id) else {
             continue;
         };
-        if state.refs.is_blocked(&msg.id) {
-            continue;
-        }
-        // A tool exchange the kernel itself owns is never foldable, whatever the
-        // host configured: see ALWAYS_PROTECTED_TOOLS.
-        if msg
-            .content
-            .tool_name()
-            .is_some_and(|name| crate::config::ALWAYS_PROTECTED_TOOLS.contains(&name))
-        {
-            result.insert(r);
-            continue;
-        }
-        let tokens = state.token_snapshot.get(&r).copied().unwrap_or(0);
-        visible.push((r, tokens));
-    }
-
-    // Rule 1: the last N messages.
-    if preserve_n > 0 {
-        for (r, _) in visible.iter().skip(visible.len().saturating_sub(preserve_n)) {
-            result.insert(*r);
-        }
-    }
-
-    // Rule 2: the last N tokens, expanding backward from the tail.
-    if preserve_tokens > 0 {
-        let mut accumulated = 0u32;
-        for (r, tokens) in visible.iter().rev() {
-            if accumulated >= preserve_tokens {
-                break;
-            }
-            result.insert(*r);
-            accumulated = accumulated.saturating_add(*tokens);
+        result.insert(r);
+        // Always-protected exchanges consume neither tail budget.
+        if !always {
+            recent += 1;
+            tokens = tokens.saturating_add(state.token_snapshot.get(&r).copied().unwrap_or(0));
         }
     }
 
@@ -327,24 +319,15 @@ pub(crate) fn protected_refs(
                 continue;
             }
             if let Some(r) = state.refs.ref_of(&msg.id) {
-                if !state.refs.is_blocked(&msg.id) {
-                    result.insert(r);
-                }
+                result.insert(r);
             }
             break;
         }
     }
 
     // Close the tool-pair gap. Monotonic: only ever adds refs.
-    {
-        let mut msg_by_ref: HashMap<MsgRef, &Message> = HashMap::new();
-        for m in messages {
-            if let Some(r) = state.refs.ref_of(&m.id) {
-                if !state.refs.is_blocked(&m.id) {
-                    msg_by_ref.insert(r, m);
-                }
-            }
-        }
+    if has_calls && !result.is_empty() {
+        let mut protected_tools = Vec::new();
         let mut call_ref_by_call_id: HashMap<&str, MsgRef> = HashMap::new();
         let mut result_ref_by_call_id: HashMap<&str, MsgRef> = HashMap::new();
         for m in messages {
@@ -357,8 +340,8 @@ pub(crate) fn protected_refs(
             let Some(r) = state.refs.ref_of(&m.id) else {
                 continue;
             };
-            if state.refs.is_blocked(&m.id) {
-                continue;
+            if result.contains(&r) {
+                protected_tools.push((m, call_id));
             }
             if is_tool_call(m) {
                 call_ref_by_call_id.insert(call_id, r);
@@ -366,13 +349,7 @@ pub(crate) fn protected_refs(
                 result_ref_by_call_id.insert(call_id, r);
             }
         }
-        for r in result.iter().copied().collect::<Vec<_>>() {
-            let Some(m) = msg_by_ref.get(&r) else {
-                continue;
-            };
-            let Some(call_id) = tool_call_id(m) else {
-                continue;
-            };
+        for (m, call_id) in protected_tools {
             if is_tool_call(m) {
                 if let Some(other) = result_ref_by_call_id.get(call_id) {
                     result.insert(*other);

@@ -1630,6 +1630,29 @@ mod tests {
         assert_eq!(s.status().active_blocks, 1, "but the block is still reported");
     }
 
+    #[test]
+    fn protected_tail_skips_kernel_tools_and_includes_paired_calls() {
+        let mut cfg = Config::new(200_000);
+        cfg.preserve_recent_messages = 1;
+        cfg.preserve_recent_tokens = 4;
+        let mut s = Session::new(cfg).with_estimator(CharsAsTokens);
+        let messages = [
+            Message::text("ask", Role::User, "look up the answer"),
+            Message::text("old", Role::Assistant, "earlier"),
+            Message::tool_call("call", "read", "a", "{}"),
+            Message::tool_result("result", "read", "a", "abc"),
+            Message::tool_call("fold", "compress", "b", "{}"),
+            Message::tool_result("receipt", "compress", "b", "applied"),
+            Message::text("end", Role::Assistant, "x"),
+        ];
+        s.process_turn(TurnInput {
+            messages: &messages, token_count: 100, render: RenderStrategy::None, now: 1,
+        });
+        let mut refs: Vec<_> = s.state().protected_refs.iter().map(|r| r.index()).collect();
+        refs.sort_unstable();
+        assert_eq!(refs, [1, 3, 4, 5, 6, 7]);
+    }
+
     // -- boundary widening --------------------------------------------------
 
     /// A model counts messages, not pairs. Naming the result without the call is
