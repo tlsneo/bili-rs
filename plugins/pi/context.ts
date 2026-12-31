@@ -162,9 +162,18 @@ export function projection(client: Client) {
     if ("resync" in reply) throw new Error("Rust engine could not reconcile Pi history");
     while (true) {
       const view = apply(messages, reply);
+      let { tokens } = reply;
+      // A folded tool result can expose an unsupported assistant prefill (#5604).
+      if ((ctx.model?.api === "anthropic-messages" || ctx.model?.api === "bedrock-converse-stream") &&
+          view.at(-1)?.role === "assistant" &&
+          messages.findLast(m => m.role !== "bashExecution" || !m.excludeFromContext)?.role !== "assistant") {
+        const content = "[bili] Earlier context was compressed above. Continue the task.";
+        view.push({ role: "user", content, timestamp: 0 });
+        tokens += Math.ceil(content.length / 4);
+      }
       showFooter(ctx, reply.footer);
       previous = leaf ? { session, leaf, count: messages.length, cursor: reply.cursor } : undefined;
-      if (!guard || guard.fits(reply.tokens, view)) return view;
+      if (!guard || guard.fits(tokens, view)) return view;
       const { version, cursor } = reply;
       const plan = await client.call<{ digest: string; text: string; distill: boolean } | null>("preflight", {
         conversationId: session, version,

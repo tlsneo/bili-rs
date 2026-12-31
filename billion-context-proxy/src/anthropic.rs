@@ -861,6 +861,20 @@ pub fn inject_tools(body: &mut Value, definitions: &[Value]) {
     }
 }
 
+/// A fold can expose an assistant tail. Never change an intentional client prefill (#5604).
+pub fn ensure_user_tail(messages: &mut Vec<Value>, client: &[Value]) {
+    let last = |items: &[Value]| items.iter().rposition(|m| m["role"] != "system");
+    if let Some(i) = last(messages)
+        && messages[i]["role"] == "assistant"
+        && !last(client).is_some_and(|j| client[j]["role"] == "assistant")
+    {
+        messages.insert(
+            i + 1,
+            json!({"role":"user", "content":"[bili] Earlier context was compressed above. Continue the task."}),
+        );
+    }
+}
+
 /// Node marks the last user text block as an ephemeral cache breakpoint before
 /// forwarding. Anthropic accepts several breakpoints; one on the newest user
 /// turn keeps the prefix cached between tool rounds without touching history.
@@ -1697,6 +1711,25 @@ mod inject_tests {
         let mut blocks = json!({"system":[{"type":"text","text":"Base"}],"messages":[]});
         inject_standing_instructions(&mut blocks);
         assert_eq!(blocks["system"].as_array().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn a_folded_tool_tail_is_not_an_assistant_prefill() {
+        let client = &[json!({"role":"user","content":[{"type":"tool_result"}]})];
+        let mut out = vec![
+            json!({"role":"user","content":"Earlier summary"}),
+            json!({"role":"assistant","content":"Reading. "}),
+            json!({"role":"system","content":"rules"}),
+        ];
+        let prefill = out.clone();
+        ensure_user_tail(&mut out, &prefill);
+        assert_eq!(out, prefill);
+        ensure_user_tail(&mut out, client);
+        ensure_user_tail(&mut out, client);
+        assert_eq!(out.len(), 4);
+        assert_eq!(&out[..2], &prefill[..2]);
+        assert_eq!(out[2]["role"], "user");
+        assert_eq!(out[3], prefill[2]);
     }
 
     #[test]

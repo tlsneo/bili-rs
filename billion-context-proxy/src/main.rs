@@ -1333,6 +1333,11 @@ async fn maybe_prepare(
     }
     let mut rebuilt = anthropic::from_core(&prepared.messages, &converted.sidecar);
     anthropic::attach_cache_breakpoint(&mut rebuilt);
+    if prepared.nudge.is_none()
+        && let Some(client) = body["messages"].as_array()
+    {
+        anthropic::ensure_user_tail(&mut rebuilt, client);
+    }
     body["messages"] = Value::Array(rebuilt);
     anthropic::inject_standing_instructions(&mut body);
     if let Some(note) = prepared.nudge.as_deref() {

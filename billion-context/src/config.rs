@@ -126,10 +126,23 @@ pub struct Config {
     pub promotion_threshold: u32,
     pub preserve_recent_messages: usize,
     pub preserve_recent_tokens: u32,
+    /// These tool names do not consume the soft tail. An explicit empty list disables exceptions.
+    #[cfg_attr(feature = "serde", serde(default = "recent_exceptions"))]
+    pub never_preserve_recent_tools: Vec<String>,
+    /// Remove matching entries from `never_preserve_recent_tools` without replacing the list.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub preserve_recent_tools: Vec<String>,
     pub protected_tools: Vec<String>,
     /// Last call per pattern, or per identity for path patterns such as `skill/*`.
     #[cfg_attr(feature = "serde", serde(default))]
     pub protected_latest_tools: Vec<String>,
+}
+
+fn recent_exceptions() -> Vec<String> {
+    ["decompress", "search_context", "read", "bash"]
+        .into_iter()
+        .map(str::to_owned)
+        .collect()
 }
 
 impl Config {
@@ -186,6 +199,8 @@ impl Config {
             promotion_threshold: 5,
             preserve_recent_messages: 3,
             preserve_recent_tokens: 5_000,
+            never_preserve_recent_tools: recent_exceptions(),
+            preserve_recent_tools: Vec::new(),
             protected_tools: Vec::new(),
             protected_latest_tools: Vec::new(),
         }

@@ -60,7 +60,7 @@ pi install ./plugins/pi
 
 ## 近期消息与工具保护
 
-以下是 `config.json` 示例。两种工具列表默认都为空，不需要保护特定工具时可省略。
+以下是 `config.json` 示例，其中 `protectedTools` 和 `protectedLatestTools` 默认都为空。
 
 ```json
 {
@@ -74,7 +74,9 @@ pi install ./plugins/pi
 ```
 
 - 普通折叠默认保留最近 3 条消息和最近 5,000 Token，两者取并集，同时保留最后的用户请求。某项设为 `0` 可关闭该项；消息条数设为 `0` 也会关闭普通折叠的最后用户保护。工具调用和结果成对保留。
-- `protectedTools` 保留所有匹配的工具交互；`protectedLatestTools` 按调用顺序只保留每条规则匹配的最新一次，不受结果返回顺序影响。旧结果仍受近期保护。
+- 默认 `read`、`bash`、`decompress`、`search_context` 的调用和结果不占近期消息条数或 Token 额度，仍然可见，满足条件时可立即折叠。这按工具名判断，不限输出大小。
+- 在 `compress` 中设置 `"preserveRecentTools": ["read"]` 可让刚读的文件也受近期保护。`neverPreserveRecentTools` 替换整个默认例外列表，设为 `[]` 可关闭全部例外。若同时设置两项，先替换列表，再按 `preserveRecentTools` 的规则从列表中移除匹配项。
+- 近期例外不能绕过 `protectedTools` 和 `protectedLatestTools`。前者保留所有匹配的工具交互；后者按调用顺序只保留每条规则匹配的最新一次，不受结果返回顺序影响。旧结果按普通近期规则处理。
 - 工具名不区分大小写，末尾 `*` 匹配前缀。带 `/` 的规则按路径分别保留，例如 `skill/*` 保留每个技能的最新加载，Pi 读取 `目录名/SKILL.md` 也算。单写 `skill` 则只保留所有技能中最新的一次。
 - 发送前预检可以放宽近期限制，但不会解除指定工具的保护。保护过多大型结果会减少可压缩空间。修改配置后重启 Rust 服务生效，不会自动展开已折叠的历史。
 

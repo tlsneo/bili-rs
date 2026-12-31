@@ -397,6 +397,43 @@ mod tests {
     use super::*;
 
     #[tokio::test]
+    async fn recent_tool_overrides_survive_a_cold_fold() {
+        let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let settings = json!({"preserveRecentTools": [" Re* "]});
+        let store = Store::with_dir(dir.clone())
+            .await
+            .with_compress_settings(&settings);
+        let turn = Turn {
+            conversation_id: "s".into(),
+            operation_id: "first".into(),
+            context_limit: 48_000,
+            model: "local".into(),
+            cursor: None,
+            messages: vec![
+                Message::text("ask", Role::User, "check this file"),
+                Message::tool_call("c1", "Read", "1", "{}"),
+                Message::tool_result("r1", "Read", "1", "file content ".repeat(500)),
+                Message::tool_call("c2", "bash", "2", "{}"),
+                Message::tool_result("r2", "bash", "2", "test output ".repeat(500)),
+            ],
+        };
+        store.pi_turn(turn).await.unwrap().unwrap();
+        drop(store);
+        let store = Store::with_dir(dir.clone())
+            .await
+            .with_compress_settings(&settings);
+        let args = json!({"content": "m00002–m00005 checks\nThe command finished successfully. The failing test was not reproduced."});
+        let (text, outcome, _) = store.tool("s", 48_000, "compress", &args).await;
+        assert_eq!(outcome, Some("applied"), "{text}");
+        let (raw, ..) = store
+            .tool("s", 48_000, "retrieve_raw", &json!({"block":"b1"}))
+            .await;
+        assert!(raw.contains("test output") && !raw.contains("file content"));
+        drop(store);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
     async fn latest_tool_pair_survives_restart_then_becomes_foldable() {
         let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
         let settings = json!({

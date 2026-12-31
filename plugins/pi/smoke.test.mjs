@@ -5,6 +5,7 @@ import { once } from "node:events";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { executable } from "./client.ts";
+import { projection } from "./context.ts";
 import { inputLimit, overflowWindow, preflight } from "./preflight.ts";
 import test from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
@@ -130,6 +131,23 @@ test("Pi sweeps a failure only on a fold and keeps the newest success intact", a
   assert.match(results[0].content, /\[Compressed .*b1/);
   assert.match(results[1].content, /Folded 1 range/);
   assert.match(JSON.stringify(views[7].messages), /RAW_MARKER/);
+});
+
+test("only a projected Anthropic or Bedrock assistant tail needs a temporary user turn", async () => {
+  const assistant = { role: "assistant", content: [{ type: "text", text: "Reading. " }] };
+  const result = { role: "toolResult", toolName: "read", toolCallId: "a", content: [{ type: "text", text: "file" }] };
+  const sessionManager = { getSessionId: () => "s", getLeafId: () => null };
+  const view = [{ id: "acp_summary_b1", text: "old" }, { id: "0:0:test" }];
+  const project = projection({ call: async () => ({ view, tokens: 50 }) });
+  for (const api of ["anthropic-messages", "bedrock-converse-stream", "openai-completions"]) {
+    const ctx = { model: { api }, sessionManager };
+    const call = { type: "toolCall", name: "read", id: "a", arguments: { path: "file" } };
+    const original = [{ ...assistant, content: [...assistant.content, call] }, result];
+    const out = await project(ctx, original);
+    assert.equal(out.at(-1).role, api === "openai-completions" ? "assistant" : "user");
+    assert.equal(original.at(-1), result);
+    assert.equal((await project(ctx, [assistant])).at(-1).role, "assistant");
+  }
 });
 
 test("an estimate alone cannot block a protected prompt with no safe fold", async t => {

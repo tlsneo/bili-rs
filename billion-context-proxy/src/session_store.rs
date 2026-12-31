@@ -757,6 +757,11 @@ impl Store {
         for (key, patterns) in [
             ("protectedTools", &mut cfg.protected_tools),
             ("protectedLatestTools", &mut cfg.protected_latest_tools),
+            (
+                "neverPreserveRecentTools",
+                &mut cfg.never_preserve_recent_tools,
+            ),
+            ("preserveRecentTools", &mut cfg.preserve_recent_tools),
         ] {
             let Some(values) = compress[key].as_array() else {
                 continue;
@@ -765,7 +770,9 @@ impl Store {
                 let name = v.as_str()?.trim();
                 (!name.is_empty()).then(|| name.to_owned())
             });
-            if let Some(valid) = names.collect::<Option<Vec<_>>>().filter(|v| !v.is_empty()) {
+            if let Some(valid) = names.collect::<Option<Vec<_>>>()
+                && (!valid.is_empty() || key == "neverPreserveRecentTools")
+            {
                 *patterns = valid;
             }
         }
@@ -4864,6 +4871,38 @@ mod tests {
             Some(SUMMARY_MAX_CHARS_CEIL)
         );
         assert_eq!(summary_max_chars(&json!({})), None);
+    }
+
+    #[test]
+    fn recent_tool_exceptions_replace_then_subtract_patterns_without_splitting_pairs() {
+        let foldable = |settings, call: &str, result: &str| {
+            let store = Store::new().with_compress_settings(&settings);
+            let turn = store.new_session(48_000, "pi").process_turn(TurnInput {
+                messages: &[
+                    Message::tool_call("c", call, "1", "{}"),
+                    Message::tool_result("r", result, "1", "x".repeat(6_000)),
+                ],
+                token_count: 1_600,
+                render: RenderStrategy::None,
+                now: 1,
+            });
+            !turn.ranges.is_empty()
+        };
+        let never = |names: Value| json!({"neverPreserveRecentTools": names});
+        assert!(!foldable(never(json!([])), "read", "read"));
+        assert!(foldable(never(json!(["Read", 1])), "bash", "bash"));
+        assert!(!foldable(never(json!(["cmd*"])), "bash", "bash"));
+        assert!(foldable(never(json!([" Cmd* "])), "cmd_run", "CMD_RUN"));
+        let subtract =
+            |p| json!({"neverPreserveRecentTools": ["cmd*"], "preserveRecentTools": [p]});
+        assert!(!foldable(subtract("C*"), "cmd_run", "cmd_run"));
+        assert!(foldable(subtract("cmd_run"), "cmd_run", "cmd_run"));
+        let latest = json!({"protectedLatestTools": ["read"]});
+        assert!(!foldable(latest, "read", "read"));
+        let all = json!({"protectedTools": ["bash"]});
+        assert!(!foldable(all, "bash", "bash"));
+        assert!(!foldable(json!({}), "pwsh", "read"));
+        assert!(!foldable(never(json!(["*"])), "read", ""));
     }
 
     #[test]

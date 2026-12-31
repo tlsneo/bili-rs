@@ -2934,10 +2934,54 @@ mod tests {
     }
 
     #[test]
+    fn fresh_tool_exceptions_leave_both_recent_budgets_for_work() {
+        for (name, count, tokens) in [
+            ("Read", 1, 0),
+            ("BASH", 0, 5_000),
+            ("decompress", 3, 5_000),
+            ("search_context", 3, 5_000),
+        ] {
+            let mut cfg = Config::new(100_000);
+            cfg.preserve_recent_messages = count;
+            cfg.preserve_recent_tokens = tokens;
+            let mut s = Session::new(cfg).with_estimator(CharsAsTokens);
+            let messages = [
+                Message::text("ask", Role::User, "investigate this failure"),
+                Message::text("work", Role::Assistant, "w".repeat(6_000)),
+                Message::tool_call("call", name, "a", "{}"),
+                Message::tool_result("result", name, "a", "r".repeat(6_000)),
+            ];
+            let turn = s.process_turn(TurnInput {
+                messages: &messages,
+                token_count: 12_100,
+                render: RenderStrategy::None,
+                now: 1,
+            });
+            assert_eq!(turn.messages, messages);
+            assert_eq!(turn.ranges.len(), 1, "{name}");
+            let r = &turn.ranges[0];
+            assert_eq!((r.start.index(), r.end.index()), (3, 4));
+            let applied = s.apply_compression(CompressRequest {
+                ranges: vec![RequestedRange {
+                    start: Boundary::Message(r.start),
+                    end: Boundary::Message(r.end),
+                    topic: None,
+                    summary: "The failing test uses an outdated configuration fixture.".into(),
+                }],
+                call_id: None,
+                now: 2,
+            });
+            assert_eq!(applied.blocks.len(), 1, "{applied:?}");
+            assert_eq!(s.block(applied.blocks[0]).unwrap().direct.len(), 2);
+        }
+    }
+
+    #[test]
     fn protected_tail_skips_kernel_tools_and_includes_paired_calls() {
         let mut cfg = Config::new(200_000);
         cfg.preserve_recent_messages = 1;
         cfg.preserve_recent_tokens = 4;
+        cfg.preserve_recent_tools.push("read".into());
         let mut s = Session::new(cfg).with_estimator(CharsAsTokens);
         let messages = [
             Message::text("ask", Role::User, "look up the answer"),

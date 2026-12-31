@@ -239,13 +239,17 @@ pub(crate) fn protected_refs(
         let receipt = foldable.contains(&i);
         let (recent, tokens) = if receipt { all } else { work };
         let in_tail = recent < preserve_n || tokens < preserve_tokens;
+        let tool = msg.content.tool_name();
         let always = state.hard_protected.contains(&msg.id)
             || (!receipt
-                && msg.content.tool_name().is_some_and(|name| {
+                && tool.is_some_and(|name| {
                     crate::config::ALWAYS_PROTECTED_TOOLS.contains(&name)
                         || policy.is_compress_tool(name)
                 }));
-        if !in_tail && !always {
+        // Skip both budgets, not the pair closure: the other half may still require protection.
+        if !always
+            && (!in_tail || tool.is_some_and(|name| crate::protected::skips_recent(name, cfg)))
+        {
             continue;
         }
         if is_summary_carrier(msg) || state.is_covered(&msg.id) {

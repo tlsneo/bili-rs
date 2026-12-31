@@ -1,4 +1,4 @@
-//! Hard protection is independent of the soft tail relaxed by emergency folds.
+//! Tool patterns for hard protection and exceptions to the soft recent tail.
 use crate::{Config, Message, MessageId, Policy};
 use std::collections::HashSet;
 
@@ -9,6 +9,14 @@ fn matches(name: &str, pattern: &str) -> bool {
             .is_some_and(|s| s.eq_ignore_ascii_case(prefix)),
         None => name.eq_ignore_ascii_case(pattern),
     }
+}
+
+pub(crate) fn skips_recent(name: &str, cfg: &Config) -> bool {
+    // Subtract from the list entries, not the expanded tool names (v0.1.219).
+    !name.is_empty()
+        && cfg.never_preserve_recent_tools.iter().any(|entry| {
+            matches(name, entry) && !cfg.preserve_recent_tools.iter().any(|p| matches(entry, p))
+        })
 }
 
 fn matches_path(path: &str, pattern: &str) -> bool {
