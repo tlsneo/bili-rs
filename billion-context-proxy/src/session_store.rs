@@ -6,6 +6,7 @@
 //! id. Only the lightweight session index is opened at startup.
 
 mod append;
+mod breaker;
 mod cache;
 #[cfg(test)]
 mod io_test;
@@ -556,6 +557,10 @@ pub struct Entry {
     fold_journal: Vec<FoldJournal>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     compress_failures: Vec<CompressFailure>,
+    #[serde(default)]
+    breaker: breaker::Breaker,
+    #[serde(default)]
+    pi_rewrite_before: u32,
     /// True only while the host is inside `apply_compression` for this entry.
     #[serde(skip)]
     fold_in_flight: bool,
@@ -634,6 +639,7 @@ impl Entry {
     fn credit_fold(&mut self, applied: &billion_context::Applied) {
         if !applied.blocks.is_empty() {
             self.compress_failures.clear();
+            self.breaker.folded(&self.session, applied);
         }
         if self.protocol == "pi" {
             self.pi_fold_credit = self
@@ -642,7 +648,13 @@ impl Entry {
         }
     }
 
-    fn record_compress_failure(&mut self, spec: String, reason: &str, text: &mut String) {
+    fn record_compress_failure(
+        &mut self,
+        spec: String,
+        reason: &str,
+        text: &mut String,
+        now: Timestamp,
+    ) {
         let failures = &mut self.compress_failures;
         let occurrences = failures.iter().filter(|f| f.spec == spec).count() + 1;
         failures.push(CompressFailure {
@@ -652,7 +664,7 @@ impl Entry {
         if failures.len() > 5 {
             failures.remove(0);
         }
-        if occurrences >= 2 {
+        if occurrences >= 2 && !self.breaker.armed(now) {
             text.push_str(&format!(
                 " [Repeat-failure guard: you have now requested this exact spec {occurrences} time(s) in this session and it keeps failing with the same error. Repeating it deterministically fails the same way until the visible context changes — do NOT re-issue it. Call acp_status and follow its current eligibility advice; continue the task if no eligible ranges remain.]"
             ));
@@ -1056,6 +1068,8 @@ impl Store {
             speculation_last_requests: None,
             summary_budget: SummaryBudgetUsage::default(),
             pi_aliases: HashMap::new(),
+            breaker: breaker::Breaker::default(),
+            pi_rewrite_before: 0,
         });
         if !protocol.is_empty() && entry.protocol != protocol {
             entry.protocol = protocol.to_owned();
@@ -1102,6 +1116,8 @@ impl Store {
             entry.pi_aliases.clear();
             entry.fold_journal.clear();
             entry.compress_failures.clear();
+            entry.breaker = breaker::Breaker::default();
+            entry.pi_rewrite_before = 0;
             entry.fold_in_flight = false;
             entry.speculation = None;
             entry.speculation_in_flight = false;
@@ -1514,7 +1530,9 @@ impl Store {
                 )
                 .text
             });
-        let nudge = armed_nudge.filter(|text| entry.last_nudge.as_deref() != Some(text.as_str()));
+        let nudge = armed_nudge
+            .filter(|text| entry.last_nudge.as_deref() != Some(text.as_str()))
+            .and_then(|text| entry.breaker.nudge(now, text));
         if let Some(text) = nudge.clone() {
             entry.last_nudge = Some(text.clone());
             entry.metrics.nudge_injected += 1;
@@ -2212,6 +2230,11 @@ impl Store {
                         // instead of the whole batch being rejected (#7762).
                         let per_call_max = summary_max_chars(args);
                         let spec = normalized_spec_key(&ranges);
+                        if entry.missing_fold_view(&ranges) {
+                            failed_spec = Some((spec, "no-visible-context", reversed));
+                            return ("[Compression FAILED: no visible context. Your refs are intact. Do NOT retry now; continue the task. [cause: no-visible-context]]".to_owned(), Some("refused"), Some(0));
+                        }
+                        let stop_on_failure = entry.breaker.next_failure_arms(now);
                         let min = entry
                             .min_compress_range
                             .unwrap_or_else(|| entry.session.config().compress.min_compress_range);
@@ -2220,9 +2243,14 @@ impl Store {
                             && chars < min
                         {
                             failed_spec = Some((spec, "too_small", reversed));
+                            let hint = if stop_on_failure {
+                                ""
+                            } else {
+                                " Combine more messages into your range(s) to meet the threshold."
+                            };
                             return (
                                 format!(
-                                    "[Compression FAILED: Total compressible content too small ({chars} chars across {} range(s), min {min}). Combine more messages into your range(s) to meet the threshold.]",
+                                    "[Compression FAILED: Total compressible content too small ({chars} chars across {} range(s), min {min}).{hint}]",
                                     ranges.len()
                                 ),
                                 Some("refused"),
@@ -2236,9 +2264,14 @@ impl Store {
                         if let Some((label, defect)) = first_summary_defect(&ranges) {
                             entry.metrics.summary_quality_refused += 1;
                             failed_spec = Some((spec, "summary_quality", reversed));
+                            let hint = if stop_on_failure {
+                                ""
+                            } else {
+                                " Rewrite it as dense bullets: what happened in the range, the decisions and their rationale, exact paths/errors, and an `Open objectives:` line for user requests that are still open."
+                            };
                             return (
                                 format!(
-                                    "[Compression FAILED: the summary for {label} {defect}. Nothing was folded. Rewrite it as dense bullets: what happened in the range, the decisions and their rationale, exact paths/errors, and an `Open objectives:` line for user requests that are still open.]"
+                                    "[Compression FAILED: the summary for {label} {defect}. Nothing was folded.{hint}]"
                                 ),
                                 Some("refused"),
                                 Some(0),
@@ -2371,11 +2404,25 @@ impl Store {
                         }
                         entry.metrics.fold_applied += applied.blocks.len() as u64;
                         let outcome = match (applied.blocks.is_empty(), applied.errors.is_empty()) {
-                            (true, true) => "success", // Already folded; no new block.
+                            (true, true) => {
+                                if entry.breaker.armed(now) {
+                                    text = "Already folded. No new block; do not resend. Continue the task.".into();
+                                }
+                                "success"
+                            }
                             (false, true) => "applied",
                             (true, false) => {
                                 entry.metrics.fold_refused += 1;
-                                failed_spec = Some((spec, applied.errors[0].kind.code(), reversed));
+                                let reason = if entry.lost_pi_anchor(&applied.errors) {
+                                    "substrate-destruction"
+                                } else {
+                                    applied.errors[0].kind.code()
+                                };
+                                if stop_on_failure {
+                                    // Keep the verdict, not the kernel's conflicting retry instructions.
+                                    text = format!("[Compression FAILED: {}]", applied.errors[0]);
+                                }
+                                failed_spec = Some((spec, reason, reversed));
                                 "refused"
                             }
                             (false, false) => {
@@ -2550,6 +2597,8 @@ impl Store {
                     entry.pi_aliases.clear();
                     entry.fold_journal.clear();
                     entry.compress_failures.clear();
+                    entry.breaker = breaker::Breaker::default();
+                    entry.pi_rewrite_before = 0;
                     entry.context_usage = None;
                     entry.pi_last_usage = None;
                     entry.pi_fold_credit = 0;
@@ -2628,6 +2677,7 @@ impl Store {
                 };
                 let mut text = tool::render_status(&status, tokens as usize, &entry.ranges);
                 text.insert_str(0, source);
+                entry.breaker.status(now, &mut text);
                 (text, Some("success"), None)
             }
             "artifact_info" | "artifact.info" => {
@@ -2717,12 +2767,17 @@ impl Store {
             other => (format!("[unknown tool: {other}]"), Some("refused"), None),
         })();
         // A recorded refusal mutates the session too: replay its receipt, not the strike.
-        let recorded_failure = failed_spec.is_some();
+        let recorded_failure =
+            matches!(name, "compress" | "acp_compress") && result.1 == Some("refused");
+        if recorded_failure {
+            let reason = failed_spec.as_ref().map(|(_, reason, _)| *reason);
+            entry.breaker.failed(now, reason, &mut result.0);
+        }
         if let Some((spec, reason, reversed)) = failed_spec {
-            if reversed {
+            if reversed && !entry.breaker.armed(now) {
                 result.0.push_str(" Note: reversed message refs were normalized to ascending order before evaluation.");
             }
-            entry.record_compress_failure(spec, reason, &mut result.0);
+            entry.record_compress_failure(spec, reason, &mut result.0, now);
         }
         count_read &= result.1 == Some("success") && !result.0.is_empty();
         if count_read {
@@ -4545,6 +4600,8 @@ mod tests {
             speculation_last_requests: None,
             summary_budget: SummaryBudgetUsage::default(),
             pi_aliases: HashMap::new(),
+            breaker: breaker::Breaker::default(),
+            pi_rewrite_before: 0,
         };
         let econ = session_economics(&entry);
         assert_eq!(econ.gross, 80 * 7 + 50 * 2);
@@ -6600,6 +6657,12 @@ mod tests {
                 let (text, ..) = store.tool(session, 200_000, "compress", &other).await;
                 assert!(!text.contains("Repeat-failure guard"), "{text}");
             }
+            // The five-spec ring outlives the circuit breaker's quiet period.
+            store
+                .with_entry(session, 200_000, |entry| {
+                    entry.breaker = breaker::Breaker::default()
+                })
+                .await;
             let (text, ..) = store
                 .tool(session, 200_000, "acp_compress", &reordered)
                 .await;

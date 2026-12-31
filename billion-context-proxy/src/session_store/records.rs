@@ -281,6 +281,7 @@ impl Entry {
     }
 
     pub(super) fn invalidate_edited_blocks(&mut self, messages: &[Message]) {
+        self.pi_rewrite_before = 0;
         if self.session.state().active_blocks().next().is_none() || self.history.rows.is_empty() {
             return;
         }
@@ -292,6 +293,9 @@ impl Entry {
             .filter(|(i, row)| messages.get(*i).is_none_or(|message| !row.matches(message)))
             .map(|(_, row)| row.message.id.base())
             .collect();
+        if self.pi_folds_replaced(messages) {
+            self.pi_rewrite_before = self.session.state().refs.cursor_hint();
+        }
         let state = self.session.state_mut();
         for block in state.blocks.iter_mut().filter(|b| b.active) {
             if block.effective.iter().any(|id| changed.contains(id.base())) {

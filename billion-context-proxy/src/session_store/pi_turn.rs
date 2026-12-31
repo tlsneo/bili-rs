@@ -261,6 +261,174 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn breaker_counts_failed_calls_per_session_and_discharges_on_net_savings() {
+        let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let store = Store::with_dir(dir.clone()).await;
+        let turn = |key: &str| Turn {
+            conversation_id: key.into(),
+            operation_id: "first".into(),
+            context_limit: 200_000,
+            model: "local".into(),
+            cursor: None,
+            messages: (1..=8)
+                .map(|i| Message::text(format!("a{i}"), Role::Assistant, "x".repeat(5000)))
+                .collect(),
+        };
+        for key in ["a", "b"] {
+            store.pi_turn(turn(key)).await.unwrap();
+        }
+        let bad = json!({"content":"no range"});
+        let first = store
+            .dispatch("a", 200_000, "compress", &bad, Some("id"), None)
+            .await;
+        assert_eq!(first.1, Some("refused"));
+        drop(store);
+        let store = Store::with_dir(dir.clone()).await;
+        assert_eq!(
+            store
+                .dispatch("a", 200_000, "compress", &bad, Some("id"), None)
+                .await,
+            first
+        );
+        let summary = "notes ".repeat(20);
+        let batch = json!({"content":format!("b11–b12\n{summary}\nb13–b14\n{summary}")});
+        let (text, ..) = store.tool("a", 200_000, "compress", &batch).await;
+        assert!(!text.contains("CIRCUIT BREAKER"), "{text}");
+        let fold = |start: &str, chars| json!({"ranges":[{"start":start,"end":start,"summary":"x".repeat(chars)}]});
+        // 1250 gross minus 751 summary tokens: one token short of clearing the strikes.
+        let small = fold("m00001", 3004);
+        assert_eq!(
+            store.tool("a", 200_000, "compress", &small).await.1,
+            Some("applied")
+        );
+        let (text, ..) = store.tool("b", 200_000, "compress", &bad).await;
+        assert!(!text.contains("CIRCUIT BREAKER"));
+        let (text, ..) = store.tool("a", 200_000, "compress", &batch).await;
+        assert!(
+            text.contains("COMPRESS CIRCUIT BREAKER: 3 consecutive"),
+            "{text}"
+        );
+        assert!(text.contains("do not poll acp_status") && !text.contains("Fix:"));
+        drop(store);
+        let store = Store::with_dir(dir.clone()).await;
+        let (status, ..) = store.tool("a", 200_000, "acp_status", &json!({})).await;
+        assert!(
+            status.contains("ARMED") && status.contains("3 / 3"),
+            "{status}"
+        );
+        let (text, outcome, count) = store.tool("a", 200_000, "compress", &small).await;
+        assert_eq!((outcome, count), (Some("success"), Some(0)));
+        assert!(!text.contains("acp_status"), "{text}");
+        let (text, ..) = store.tool("a", 200_000, "compress", &batch).await;
+        assert!(
+            text.contains("4 consecutive") && !text.contains("b11") && !text.contains("acp_status"),
+            "{text}"
+        );
+        let (text, ..) = store.tool("a", 200_000, "compress", &bad).await;
+        assert!(
+            text.contains("5 consecutive") && text.contains("content"),
+            "{text}"
+        );
+        // Session B has only one strike. Its fourth call must still execute after three failures.
+        for expected in [false, true] {
+            let (text, ..) = store.tool("b", 200_000, "compress", &batch).await;
+            assert_eq!(text.contains("CIRCUIT BREAKER"), expected, "{text}");
+        }
+        let big = fold("m00002", 3000);
+        for key in ["b", "a"] {
+            let (_, outcome, count) = store.tool(key, 200_000, "compress", &big).await;
+            assert_eq!((outcome, count), (Some("applied"), Some(1)));
+            let (status, ..) = store.tool(key, 200_000, "acp_status", &json!({})).await;
+            assert!(!status.contains("ARMED"), "{status}");
+        }
+        drop(store);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn breaker_allows_one_kernel_rescue_but_reanchors_after_a_history_rewrite() {
+        let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let mut store = Store::with_dir(dir.clone()).await;
+        let turn = |key: &str, id: &str| Turn {
+            conversation_id: key.into(),
+            operation_id: id.into(),
+            context_limit: 40_000,
+            model: "local".into(),
+            cursor: None,
+            messages: vec![
+                Message::text("user", Role::User, "Measure"),
+                Message::text("a", Role::Assistant, "a".repeat(48_000)),
+                Message::text("b", Role::Assistant, "b".repeat(56_000)),
+                Message::text("tail", Role::User, "c".repeat(24_000)),
+                Message::text("reply", Role::Assistant, "Ok"),
+                Message::text("last", Role::User, "Continue"),
+            ],
+        };
+        let args = json!({"content":format!("m00001–m00010 history\n{}", "summary ".repeat(20))});
+        let mut original = turn("rewrite", "old");
+        original.messages = (1..=16)
+            .map(|i| Message::text(format!("old{i}"), Role::Assistant, "old ".repeat(200)))
+            .collect();
+        store.pi_turn(original).await.unwrap();
+        assert_eq!(
+            store.tool("rewrite", 40_000, "compress", &args).await.1,
+            Some("applied")
+        );
+        // A surviving original with a reminted ID is not evidence of wholesale loss.
+        let shifted = [Message::text("moved", Role::Assistant, "old ".repeat(200))];
+        let guard = store.lock_session("rewrite").await.unwrap();
+        assert!(!guard.as_ref().unwrap().pi_folds_replaced(&shifted));
+        drop(guard);
+        for key in ["normal", "rewrite"] {
+            store.pi_turn(turn(key, "1")).await.unwrap();
+            for _ in 0..4 {
+                let (text, result, ..) = store.tool(key, 40_000, "compress", &args).await;
+                assert_eq!(result, Some("refused"), "{key}: {text}");
+                if key == "rewrite" {
+                    assert!(text.contains("substrate-destruction"), "{text}");
+                    if text.contains("CIRCUIT BREAKER") {
+                        assert!(
+                            text.contains("run acp_status once") && !text.contains("do not poll")
+                        );
+                    }
+                }
+            }
+            for id in ["2", "3", "4"] {
+                if id == "4" {
+                    drop(store);
+                    store = Store::with_dir(dir.clone()).await;
+                    let usage = Usage {
+                        input: 34_000,
+                        cached: 0,
+                        output: 20,
+                        context: 34_000,
+                    };
+                    store
+                        .record_usage(key, Some("local"), usage, None)
+                        .await
+                        .unwrap();
+                }
+                let bytes = store.pi_turn(turn(key, id)).await.unwrap().unwrap();
+                let reply: Value = serde_json::from_slice(&bytes).unwrap();
+                if key == "normal" && id == "3" {
+                    assert!(reply["nudge"].as_str().unwrap().contains("BREAKER RESCUE"));
+                    assert_eq!(store.pi_turn(turn(key, id)).await.unwrap().unwrap(), bytes);
+                } else {
+                    assert!(reply["nudge"].is_null(), "{key}: {id}");
+                }
+            }
+            let (status, ..) = store.tool(key, 40_000, "acp_status", &json!({})).await;
+            assert!(
+                status.contains("4 / 3") && status.contains("m000"),
+                "{status}"
+            );
+            assert_eq!(status.contains("substrate-destruction"), key == "rewrite");
+        }
+        drop(store);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
     async fn footer_keeps_totals_when_a_block_is_unfolded() {
         let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
         let mut store = Store::with_dir(dir.clone()).await;
