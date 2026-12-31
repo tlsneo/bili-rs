@@ -207,6 +207,46 @@ struct FoldBatch {
 }
 
 impl FoldBatch {
+    fn rejection(
+        &self,
+        state: &State,
+        estimator: &dyn TokenEstimator,
+    ) -> Option<(RangeErrorKind, String)> {
+        let created = &state.blocks[self.first_new..];
+        if created.is_empty() {
+            return None;
+        }
+        let lost = self.lost_coverage(state);
+        if lost > 0 {
+            return Some((
+                RangeErrorKind::CoverageRegression,
+                format!(
+                    "Nothing was folded: this batch would leave {lost} previously folded message(s) uncovered"
+                ),
+            ));
+        }
+        // #2748: count final summaries, including host additions. A summary created and
+        // absorbed in this batch cancels against its cost in the consuming block.
+        let saved: i64 = created
+            .iter()
+            .map(|b| i64::from(b.compressed_tokens) - i64::from(estimator.count(&b.summary)))
+            .sum();
+        if saved > 0 {
+            return None;
+        }
+        let change = if saved == 0 {
+            "leave the context size unchanged".to_owned()
+        } else {
+            format!("grow the context by {} estimated token(s)", -saved)
+        };
+        Some((
+            RangeErrorKind::NoNetShrink,
+            format!(
+                "Compression refused: no net shrink — this batch would {change}. Nothing was folded"
+            ),
+        ))
+    }
+
     // #3322: only previously active blocks retired by this batch can lose coverage.
     fn lost_coverage(&self, state: &State) -> usize {
         if self.retired.is_empty() {
@@ -615,7 +655,7 @@ impl Session {
 
     // -- folding -----------------------------------------------------------
 
-    /// Stale refs fail individually. Losing previously folded coverage rejects the whole batch.
+    /// Stale refs fail individually. The batch must preserve coverage and shrink the context.
     pub fn apply_compression(&mut self, req: CompressRequest) -> Applied {
         let batch = self.stage_compression(req);
         self.commit_compression(batch)
@@ -713,18 +753,15 @@ impl Session {
 
     fn commit_compression(&mut self, batch: FoldBatch) -> Applied {
         let created = &self.state.blocks[batch.first_new..];
-        let lost = batch.lost_coverage(&self.state);
-        if lost > 0 {
+        if let Some((kind, detail)) = batch.rejection(&self.state, self.estimator.as_ref()) {
             let errors = created
                 .iter()
                 .filter_map(|b| b.span)
                 .map(|(start, end)| RangeError {
                     start: boundary_label(start),
                     end: boundary_label(end),
-                    kind: RangeErrorKind::CoverageRegression,
-                    detail: format!(
-                        "Nothing was folded: this batch would leave {lost} previously folded message(s) uncovered"
-                    ),
+                    kind,
+                    detail: detail.clone(),
                 })
                 .collect();
             self.state.blocks.truncate(batch.first_new);
@@ -1611,6 +1648,12 @@ mod tests {
         };
         let summary = "The user and assistant agreed on the storage layout and verification steps.";
         let fold = |s: &mut Session, start, end| {
+            let summary = match start {
+                Boundary::Block(_) => {
+                    "The user approved the storage layout and verification steps."
+                }
+                Boundary::Message(_) => summary,
+            };
             let applied = s.apply_compression(CompressRequest {
                 call_id: None,
                 ranges: vec![RequestedRange {
@@ -1690,7 +1733,15 @@ mod tests {
                     start,
                     end,
                     topic: None,
-                    summary: "The assistant verified the selected parts of the inspection.".into(),
+                    summary: match start {
+                        Boundary::Block(_) => {
+                            "The selected parts passed the assistant's inspection."
+                        }
+                        Boundary::Message(_) => {
+                            "The assistant verified the selected parts of the inspection."
+                        }
+                    }
+                    .into(),
                 }],
                 now: 2,
             })
@@ -1701,7 +1752,7 @@ mod tests {
             let mut branch = s.fork();
             let b = Boundary::Block(middle);
             if promote {
-                fold(&mut branch, b, b);
+                assert!(fold(&mut branch, b, b).is_ok());
             }
             turn(&mut branch);
             let applied = fold(&mut branch, m(3), m(5));
@@ -1746,11 +1797,11 @@ mod tests {
     fn distillation_keeps_unrecoverable_media_and_its_tool_call_visible() {
         let messages = [
             Message::text("user", Role::User, "inspect the chart"),
-            Message::text("a", Role::Assistant, "first section"),
+            Message::text("a", Role::Assistant, "first section ".repeat(10)),
             Message::reasoning("why", Role::Assistant, "check chart"),
             Message::tool_call("c", "read", "chart", "{}"),
             Message::tool_result("r", "read", "chart", "graph").with_unrecoverable_payload(true),
-            Message::text("z", Role::Assistant, "second section"),
+            Message::text("z", Role::Assistant, "second section ".repeat(10)),
         ];
         let mut cfg = Config::new(200_000);
         cfg.preserve_recent_messages = 0;
@@ -2235,7 +2286,8 @@ mod tests {
                 start: Boundary::Message(MsgRef::new(1).unwrap()),
                 end: Boundary::Message(MsgRef::new(2).unwrap()),
                 topic: None,
-                summary: "alpha and beta, folded into one paragraph of prose.".into(),
+                summary: "The assistant answered both questions about alpha and beta in detail."
+                    .into(),
             }],
             now: 2,
         })
@@ -2529,7 +2581,12 @@ mod tests {
         vec![
             Message::text("u0", Role::User, "go look for the parser"),
             Message::tool_call("c0", "grep", "call-1", "{\"q\":\"parser\"}"),
-            Message::tool_result("r0", "grep", "call-1", "two files matched"),
+            Message::tool_result(
+                "r0",
+                "grep",
+                "call-1",
+                "src/parser.rs:1: pub mod parser;\ntests/parser.rs:4: use crate::parser;",
+            ),
             Message::text("a0", Role::Assistant, "found it"),
         ]
     }

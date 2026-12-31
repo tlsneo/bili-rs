@@ -551,11 +551,8 @@ mod tests {
         fs::remove_dir_all(dir).unwrap();
     }
 
-    #[tokio::test]
-    async fn breaker_counts_failed_calls_per_session_and_discharges_on_net_savings() {
-        let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
-        let store = Store::with_dir(dir.clone()).await;
-        let turn = |key: &str| Turn {
+    fn breaker_turn(key: &str) -> Turn {
+        Turn {
             conversation_id: key.into(),
             operation_id: "first".into(),
             context_limit: 200_000,
@@ -564,9 +561,72 @@ mod tests {
             messages: (1..=8)
                 .map(|i| Message::text(format!("a{i}"), Role::Assistant, "x".repeat(5000)))
                 .collect(),
+        }
+    }
+
+    #[tokio::test]
+    async fn net_shrink_checks_the_whole_batch_without_arming_the_breaker() {
+        let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let store = Store::with_dir(dir.clone()).await;
+        store.pi_turn(breaker_turn("s")).await.unwrap().unwrap();
+        // Each source costs 1250 tokens. The first summary grows by 250.
+        let batch = |n| {
+            json!({"ranges": [
+                {"start":"m00001", "end":"m00001", "summary":"甲".repeat(1500)},
+                {"start":"m00002", "end":"m00002", "summary":"乙".repeat(n)}
+            ]})
         };
+        let neutral = batch(1000);
+        let first = store
+            .dispatch("s", 200_000, "compress", &neutral, Some("one"), None)
+            .await;
+        assert_eq!((first.1, first.2), (Some("refused"), Some(0)));
+        assert!(first.0.contains("unchanged") && first.0.contains("shorter summary"));
+        assert_eq!(first.0.matches("Nothing was folded").count(), 1);
+        drop(store);
+        let store = Store::with_dir(dir.clone()).await;
+        let replay = store
+            .dispatch("s", 200_000, "compress", &neutral, Some("one"), None)
+            .await;
+        assert_eq!(replay, first);
+        for n in [2, 3] {
+            let (text, outcome, count) = store.tool("s", 200_000, "compress", &batch(1001)).await;
+            assert_eq!((outcome, count), (Some("refused"), Some(0)), "{text}");
+            assert!(text.contains("grow the context by 1 "), "{text}");
+            assert!(text.contains(&format!("{n} time(s)")), "{text}");
+            assert!(!text.contains("CIRCUIT BREAKER"), "{text}");
+        }
+        let status = store.status_json("s").await.unwrap();
+        assert_eq!(
+            status["foldTxn"]["recentFailures"][0]["reason"],
+            "gate:no-net-shrink"
+        );
+        assert_eq!(status["blocks"], json!([]));
+        assert_eq!(store.pi_footer("s").await.unwrap().tokens, 0);
+
+        // Even one token of aggregate savings is enough. The rejected attempts used no IDs.
+        let (text, outcome, count) = store.tool("s", 200_000, "compress", &batch(999)).await;
+        assert_eq!((outcome, count), (Some("applied"), Some(2)), "{text}");
+        assert!(text.contains("b1, b2"), "{text}");
+        // Replacing b2 removes its 999-token summary, not the 1250-token original again.
+        let merge = |n| json!({"ranges":[{"start":"b2", "end":"b2", "summary":"丙".repeat(n)}]});
+        let (text, outcome, _) = store.tool("s", 200_000, "compress", &merge(1000)).await;
+        assert_eq!(outcome, Some("refused"), "{text}");
+        assert!(text.contains("no net shrink"), "{text}");
+        assert_eq!(store.pi_footer("s").await.unwrap().tiers, [2, 0, 0]);
+        let (text, outcome, _) = store.tool("s", 200_000, "compress", &merge(998)).await;
+        assert_eq!(outcome, Some("applied"), "{text}");
+        assert_eq!(store.pi_footer("s").await.unwrap().tiers, [1, 1, 0]);
+        drop(store);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn breaker_counts_failed_calls_per_session_and_discharges_on_net_savings() {
+        let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let store = Store::with_dir(dir.clone()).await;
         for key in ["a", "b"] {
-            store.pi_turn(turn(key)).await.unwrap();
+            store.pi_turn(breaker_turn(key)).await.unwrap();
         }
         let bad = json!({"content":"no range"});
         let first = store
@@ -930,7 +990,8 @@ mod tests {
             .await;
         assert!(raw.contains("Separate details") && !raw.contains("[hidden]"));
         store.pi_turn(turn("second")).await.unwrap().unwrap();
-        let (text, outcome, _) = store.tool("s", 200_000, "compress", &fold("b1–b1")).await;
+        let merge = json!({"content":"b1–b1 report\nThe report covers both research and implementation notes."});
+        let (text, outcome, _) = store.tool("s", 200_000, "compress", &merge).await;
         assert_eq!(outcome, Some("applied"), "{text}");
         store.pi_turn(turn("third")).await.unwrap().unwrap();
         drop(store);
@@ -975,8 +1036,19 @@ mod tests {
             .pi_turn(turn("first", None, messages.clone()))
             .await
             .unwrap();
-        for (id, span) in [("old", "m00002–m00002"), ("new", "b1–b1")] {
-            let args = json!({"content": format!("{span} chart\nThe chart showed the baseline measurements before the second round of changes.")});
+        for (id, span, summary) in [
+            (
+                "old",
+                "m00002–m00002",
+                "The chart showed the baseline measurements before the second round of changes.",
+            ),
+            (
+                "new",
+                "b1–b1",
+                "The chart showed baseline measurements before round two.",
+            ),
+        ] {
+            let args = json!({"content": format!("{span} chart\n{summary}")});
             let (receipt, outcome, _) = store
                 .dispatch("s", 100_000, "compress", &args, Some(id), None)
                 .await;

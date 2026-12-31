@@ -664,7 +664,11 @@ impl Entry {
         if failures.len() > 5 {
             failures.remove(0);
         }
-        if occurrences >= 2 && !self.breaker.armed(now) {
+        if occurrences >= 2 && reason == RangeErrorKind::NoNetShrink.code() {
+            text.push_str(&format!(
+                " [Repeat-failure guard: these ranges have failed {occurrences} time(s). Do not retry unchanged; shorten the summary or move on.]"
+            ));
+        } else if occurrences >= 2 && !self.breaker.armed(now) {
             text.push_str(&format!(
                 " [Repeat-failure guard: you have now requested this exact spec {occurrences} time(s) in this session and it keeps failing with the same error. Repeating it deterministically fails the same way until the visible context changes — do NOT re-issue it. Call acp_status and follow its current eligibility advice; continue the task if no eligible ranges remain.]"
             ));
@@ -1777,7 +1781,7 @@ impl Store {
             entry.nudge_ignored_counted = false;
             let mut text = tool::render_compress(&applied.blocks, &applied.errors);
             text.push_str(&format!(
-                "\n[auto-fallback: {reason} — the host folded this range itself because the model left the nudge unanswered. Result: {} block(s), {} error(s)]",
+                "\n[auto-fallback: {reason} — the host requested this fold because the model left the nudge unanswered. Result: {} block(s), {} error(s)]",
                 applied.blocks.len(),
                 applied.errors.len()
             ));
@@ -2421,7 +2425,7 @@ impl Store {
                                 } else {
                                     applied.errors[0].kind.code()
                                 };
-                                if stop_on_failure {
+                                if stop_on_failure && reason != RangeErrorKind::NoNetShrink.code() {
                                     // Keep the verdict, not the kernel's conflicting retry instructions.
                                     text = format!("[Compression FAILED: {}]", applied.errors[0]);
                                 }
@@ -2774,7 +2778,10 @@ impl Store {
             matches!(name, "compress" | "acp_compress") && result.1 == Some("refused");
         if recorded_failure {
             let reason = failed_spec.as_ref().map(|(_, reason, _)| *reason);
-            entry.breaker.failed(now, reason, &mut result.0);
+            // A shorter summary can succeed on exactly the same ranges.
+            if reason != Some(RangeErrorKind::NoNetShrink.code()) {
+                entry.breaker.failed(now, reason, &mut result.0);
+            }
         }
         if let Some((spec, reason, reversed)) = failed_spec {
             if reversed && !entry.breaker.armed(now) {
@@ -4677,7 +4684,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_per_call_summary_ceiling_lets_an_over_long_summary_land() {
-        let long = "The archive explains the deployment constraint in detail. ".repeat(90);
+        let long = "The archive explains the deployment constraint in detail. ".repeat(240);
         let body = json!({
             "messages": [
                 {"role": "user", "content": [{"type": "text", "text": long}]},
@@ -4861,6 +4868,19 @@ mod tests {
             )
             .await;
         assert_eq!(outcome, Some("refused"), "{text}");
+        assert!(!text.contains("host-carried"), "{text}");
+
+        // Omitting the user turn appears to save tokens, until the host carries it back.
+        let (text, outcome, _) = store
+            .tool(
+                "carry-live",
+                200_000,
+                "compress",
+                &json!({"ranges": [{"start": "m00001", "end": "m00002", "summary": long}]}),
+            )
+            .await;
+        assert_eq!(outcome, Some("refused"), "{text}");
+        assert!(text.contains("no net shrink"), "{text}");
         assert!(!text.contains("host-carried"), "{text}");
 
         let (text, outcome, blocks) = store
@@ -6398,8 +6418,15 @@ mod tests {
         history[2] = Message::text("second", Role::Assistant, "next result ".repeat(500));
         for store in [&full, &disk] {
             store.prepare("s", 200_000, &history, 30_000, None).await;
-            for (start, end) in [("m00002", "m00003"), ("b1", "b1")] {
-                let args = json!({"ranges":[{"start":start, "end":end, "summary":P3_SUMMARY}]});
+            for (start, end, summary) in [
+                ("m00002", "m00003", P3_SUMMARY),
+                (
+                    "b1",
+                    "b1",
+                    "Three config rows moved; the rejected vendor and path are recorded.",
+                ),
+            ] {
+                let args = json!({"ranges":[{"start":start, "end":end, "summary":summary}]});
                 let (text, outcome, _) = store.tool("s", 200_000, "compress", &args).await;
                 assert_eq!(outcome, Some("applied"), "{text}");
             }

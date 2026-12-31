@@ -4,8 +4,8 @@
 //! original TypeScript implementation:
 //!
 //! 1. **The schema is the prompt.** Everything the model needs to get a range
-//!    right (which refs are legal, that the summary is capped, that a rejected
-//!    range does not cost it the others) is stated in the tool description,
+//!    right (which refs are legal, that the summary is capped, that the batch
+//!    must shrink the context) is stated in the tool description,
 //!    because a model reads the description far more reliably than a system
 //!    prompt buried 40k tokens up.
 //! 2. **Rejections are instructions.** A failed range comes back as text that
@@ -59,8 +59,8 @@ pub fn compress_definition() -> Value {
             "Fold a contiguous span by passing its first and last ref. ",
             "The originals disappear from the next turn but the refs stay valid: ",
             "a later turn can cite the summary, and the host can still retrieve it. ",
-            "Ranges are independent — if one is rejected the others still apply, ",
-            "and the rejection tells you what to fix. ",
+            "Stale ranges can be skipped. The remaining ranges must shrink the ",
+            "context in total or nothing is folded. ",
             "Only fold text you have already read and can summarize without losing ",
             "anything you will need later."
         ),
@@ -435,6 +435,13 @@ fn required_str(
 /// next action depends on both: it must stop re-folding what landed, and retry
 /// only what did not.
 pub fn render_compress(blocks: &[BlockId], errors: &[RangeError]) -> String {
+    // Net change belongs to the batch, not to each rejected range.
+    if let Some(error) = errors
+        .first()
+        .filter(|e| e.kind == billion_context::RangeErrorKind::NoNetShrink)
+    {
+        return format!("[{}. {}.]", error.detail, error.kind.hint());
+    }
     let mut out = String::new();
 
     if blocks.is_empty() {
