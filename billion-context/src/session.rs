@@ -188,9 +188,7 @@ pub struct Session {
     /// `tool_call` has to reach forward to its result. Ref numbers alone cannot
     /// answer that — they say nothing about which message answers which, and after
     /// a prune a ref index is not a message index either.
-    last_shapes: Vec<(MessageId, Shape)>,
-    // Distillation can span raw messages the model never explicitly named.
-    unrecoverable: HashSet<MessageId>,
+    fold_input: FoldInput,
     /// Who rewrites the transcript when a block covers a span. See [`ViewMode`].
     view: ViewMode,
     /// Whether to re-identify a resent original by content. See
@@ -250,8 +248,7 @@ impl Session {
             pipeline: pipeline::default_pipeline(),
             state: State::new(),
             last_view: HashMap::new(),
-            last_shapes: Vec::new(),
-            unrecoverable: HashSet::new(),
+            fold_input: FoldInput::default(),
             view: ViewMode::default(),
             reconcile: true,
         }
@@ -285,6 +282,11 @@ impl Session {
         &self.config
     }
 
+    /// Use the host's model-specific size gate for batching and nudge estimates.
+    pub fn set_min_compress_range(&mut self, min_chars: usize) {
+        self.config.compress.min_compress_range = min_chars;
+    }
+
     pub fn state(&self) -> &State {
         &self.state
     }
@@ -303,8 +305,7 @@ impl Session {
             pipeline: pipeline::default_pipeline(),
             state: self.state.clone(),
             last_view: self.last_view.clone(),
-            last_shapes: self.last_shapes.clone(),
-            unrecoverable: self.unrecoverable.clone(),
+            fold_input: self.fold_input.clone(),
             view: self.view,
             reconcile: self.reconcile,
         }
@@ -456,16 +457,7 @@ impl Session {
         } else {
             self.last_view.clear();
         }
-        self.unrecoverable.clear();
-        self.last_shapes = messages
-            .iter()
-            .map(|m| {
-                if m.has_unrecoverable_payload() {
-                    self.unrecoverable.insert(m.id.clone());
-                }
-                (m.id.clone(), Shape::of(m))
-            })
-            .collect();
+        self.fold_input = FoldInput::new(messages);
     }
 
     /// Keep the fingerprint index in step with what the host currently holds.
@@ -594,22 +586,64 @@ impl Session {
             tokens_compressed,
         }
     }
+}
+
+#[derive(Clone, Default)]
+pub(crate) struct FoldInput {
+    shapes: Vec<(MessageId, Shape)>,
+    unrecoverable: HashSet<MessageId>,
+}
+
+impl FoldInput {
+    pub(crate) fn new(messages: &[Message]) -> Self {
+        let mut unrecoverable = HashSet::new();
+        let shapes = messages
+            .iter()
+            .map(|m| {
+                if m.has_unrecoverable_payload() {
+                    unrecoverable.insert(m.id.clone());
+                }
+                (m.id.clone(), Shape::of(m))
+            })
+            .collect();
+        Self {
+            shapes,
+            unrecoverable,
+        }
+    }
+}
+
+/// Read-only inputs for one projection. Recommendations share one index;
+/// applying a batch rebuilds it after each range because coverage can change.
+pub(crate) struct FoldView<'a> {
+    state: &'a State,
+    last_shapes: &'a [(MessageId, Shape)],
+    protected: &'a HashSet<MsgRef>,
+    foldable: Vec<bool>,
+    raw: HashMap<&'a MessageId, usize>,
+    summaries: HashMap<BlockId, usize>,
+    anchors: HashMap<BlockId, usize>,
+    covered: HashSet<usize>,
+    pub(crate) integrity: crate::recommend::Integrity<'a>,
+}
+
+impl<'a> FoldView<'a> {
+    fn is_protected(&self, id: &MessageId) -> bool {
+        self.state
+            .refs
+            .ref_of(id)
+            .is_some_and(|r| self.protected.contains(&r))
+    }
 
     // Never place an answer before a protected question, or cut a tool exchange in half.
     fn protected_cut(&self, lo: usize, hi: usize) -> Option<usize> {
         let slice = &self.last_shapes[lo..=hi];
-        let protected = |(id, _): &(MessageId, Shape)| {
-            self.state
-                .refs
-                .ref_of(id)
-                .is_some_and(|r| self.state.protected_refs.contains(&r))
-        };
-        let cut = slice.iter().position(protected)?;
+        let cut = slice.iter().position(|(id, _)| self.is_protected(id))?;
         let (before, after) = slice.split_at(cut);
         if before.is_empty()
             || !after
                 .iter()
-                .any(|m| !protected(m) && !matches!(m.1, Shape::Summary(_)))
+                .any(|(id, shape)| !self.is_protected(id) && !matches!(shape, Shape::Summary(_)))
         {
             return None;
         }
@@ -628,37 +662,83 @@ impl Session {
         Some(lo + cut - 1)
     }
 
-    fn fold_plan(&self, range: &RequestedRange) -> Result<FoldPlan, (RangeErrorKind, String)> {
-        // Block ids reflect creation order, not transcript order. A cold Pi view
-        // also carries summaries under original ids, so use the carrier metadata.
+    pub(crate) fn new(
+        state: &'a State,
+        input: &'a FoldInput,
+        protected: &'a HashSet<MsgRef>,
+    ) -> Self {
+        let last_shapes = &input.shapes;
+        // A cold Pi view can carry summaries under original ids.
         let mut summaries = HashMap::new();
-        let mut raw = HashMap::new();
-        for (i, (id, shape)) in self.last_shapes.iter().enumerate() {
+        let mut raw = HashMap::with_capacity(last_shapes.len());
+        let mut foldable = vec![false; last_shapes.len()];
+        for (i, (id, shape)) in last_shapes.iter().enumerate() {
             if let Shape::Summary(b) = shape {
                 summaries.insert(*b, i);
             } else {
                 raw.insert(id, i);
+                foldable[i] = state.refs.ref_of(id).is_some() && !input.unrecoverable.contains(id);
             }
         }
         let mut anchors = HashMap::new();
-        let mut folded = HashSet::new();
-        for block in self.state.active_blocks() {
-            // A full-log host (or a second fold before re-projection) may have
-            // only originals. Remove owned ids from the direct candidates.
+        let mut covered = HashSet::new();
+        // Prune already indexed ownership. Don't walk the archive on every Pi turn.
+        let visible_owners = state.owners.as_ref().map(|owners| {
+            raw.keys()
+                .filter_map(|id| owners.get(id.base()))
+                .collect::<HashSet<_>>()
+        });
+        for block in state.active_blocks() {
+            if visible_owners
+                .as_ref()
+                .is_some_and(|ids| !ids.contains(&block.id))
+            {
+                continue;
+            }
+            // A full-log host (or a second fold before re-projection) may have only originals.
             for id in &block.effective {
                 if let Some(i) = raw.remove(id) {
-                    folded.insert(id.clone());
+                    foldable[i] = false;
+                    if matches!(
+                        last_shapes[i].1,
+                        Shape::Call(_) | Shape::Result(_) | Shape::Reasoning
+                    ) {
+                        covered.insert(i);
+                    }
                     let anchor = anchors.entry(block.id).or_insert(i);
                     *anchor = (*anchor).min(i);
                 }
             }
         }
+        Self {
+            state,
+            last_shapes,
+            protected,
+            foldable,
+            raw,
+            summaries,
+            anchors,
+            covered,
+            integrity: crate::recommend::Integrity::new(last_shapes),
+        }
+    }
+
+    pub(crate) fn can_fold(&self, range: &Range) -> bool {
+        self.project(Boundary::Message(range.start), Boundary::Message(range.end))
+            .is_ok()
+    }
+
+    fn project(
+        &self,
+        start: Boundary,
+        end: Boundary,
+    ) -> Result<ProjectedSpan, (RangeErrorKind, String)> {
         let position = |boundary| {
             let index = match boundary {
-                Boundary::Message(r) => self.state.refs.raw_of(r).map(|id| raw.get(id)),
+                Boundary::Message(r) => self.state.refs.raw_of(r).map(|id| self.raw.get(id)),
                 Boundary::Block(b) => self.state.block(b).map(|block| {
                     if block.active {
-                        summaries.get(&b).or_else(|| anchors.get(&b))
+                        self.summaries.get(&b).or_else(|| self.anchors.get(&b))
                     } else {
                         None
                     }
@@ -676,16 +756,16 @@ impl Session {
                 Some(Some(i)) => Ok(*i),
             }
         };
-        let a = position(range.start)?;
-        let z = position(range.end)?;
+        let a = position(start)?;
+        let z = position(end)?;
         let (mut lo, mut hi) = (a.min(z), a.max(z));
-        let mut span = (range.start, range.end);
+        let mut span = (start, end);
         let plain = matches!(span, (Boundary::Message(_), Boundary::Message(_)));
         // Refs are stable names, not positions: folded and filtered originals can
         // separate two consecutive messages in the last projection.
-        for (boundary, i) in [(range.start, a), (range.end, z)] {
+        for (boundary, i) in [(start, a), (end, z)] {
             if let Boundary::Message(r) = boundary {
-                let (start, end) = self.widen(r, r);
+                let (start, end) = self.widen(i, r);
                 if i == lo && start != r {
                     lo = position(Boundary::Message(start))?;
                 }
@@ -705,6 +785,44 @@ impl Session {
                 }
             }
         }
+        let eligible =
+            |i: usize| self.foldable[i] && (plain || !self.is_protected(&self.last_shapes[i].0));
+        // A full-log host can still have previously folded tool exchanges in view.
+        let check = if self.covered.is_empty() {
+            lo..hi + 1
+        } else {
+            0..self.last_shapes.len()
+        };
+        let withdrawn = self.integrity.withdrawals(check, |i| {
+            ((lo..=hi).contains(&i) && eligible(i)) || self.covered.contains(&i)
+        });
+        let direct: Vec<_> = (lo..=hi)
+            .filter(|&i| eligible(i) && !withdrawn.contains(&i))
+            .map(|i| self.last_shapes[i].0.clone())
+            .collect();
+        if plain && direct.is_empty() {
+            return Err((
+                RangeErrorKind::TooSmall,
+                "no new foldable messages in this view".into(),
+            ));
+        }
+        Ok(ProjectedSpan {
+            lo,
+            hi,
+            span,
+            direct,
+            plain,
+        })
+    }
+
+    fn fold_plan(&self, range: &RequestedRange) -> Result<FoldPlan, (RangeErrorKind, String)> {
+        let ProjectedSpan {
+            lo,
+            hi,
+            span,
+            direct,
+            plain,
+        } = self.project(range.start, range.end)?;
         let mut nested = Vec::new();
         for (i, block) in self
             .state
@@ -713,7 +831,7 @@ impl Session {
             .enumerate()
             .filter(|(_, b)| b.active)
         {
-            if [summaries.get(&block.id), anchors.get(&block.id)]
+            if [self.summaries.get(&block.id), self.anchors.get(&block.id)]
                 .into_iter()
                 .flatten()
                 .any(|p| (lo..=hi).contains(p))
@@ -736,26 +854,6 @@ impl Session {
         let (absorb, keep) = nested
             .into_iter()
             .partition(|&i| self.state.blocks[i].tier == target);
-        let mut direct: Vec<_> = self.last_shapes[lo..=hi]
-            .iter()
-            .filter_map(|(id, _)| {
-                let r = self.state.refs.ref_of(id)?;
-                (raw.contains_key(id)
-                    && !self.unrecoverable.contains(id)
-                    && (plain || !self.state.protected_refs.contains(&r)))
-                .then(|| id.clone())
-            })
-            .collect();
-        // Check the post-merge view, including coverage that already existed.
-        folded.extend(direct.iter().cloned());
-        let withdrawn = crate::recommend::shape_withdrawals(&self.last_shapes, &folded);
-        direct.retain(|id| !withdrawn.contains(id));
-        if plain && direct.is_empty() {
-            return Err((
-                RangeErrorKind::TooSmall,
-                "no new foldable messages in this view".into(),
-            ));
-        }
         Ok(FoldPlan {
             tier,
             direct,
@@ -764,7 +862,17 @@ impl Session {
             span,
         })
     }
+}
 
+struct ProjectedSpan {
+    lo: usize,
+    hi: usize,
+    span: (Boundary, Boundary),
+    direct: Vec<MessageId>,
+    plain: bool,
+}
+
+impl Session {
     fn apply_one(
         &mut self,
         range: &RequestedRange,
@@ -778,7 +886,8 @@ impl Session {
             absorb,
             keep,
             mut span,
-        } = self.fold_plan(range)?;
+        } = FoldView::new(&self.state, &self.fold_input, &self.state.protected_refs)
+            .fold_plan(range)?;
         let summary_len = range.summary.chars().count();
         if summary_len < self.config.compress.min_summary_length {
             return Err((
@@ -869,7 +978,9 @@ impl Session {
         }
         Ok((id, tokens))
     }
+}
 
+impl FoldView<'_> {
     /// Move a span outward until it no longer splits a tool pair or a reasoning
     /// run.
     ///
@@ -882,19 +993,16 @@ impl Session {
     /// Widening only ever grows a span, never shrinks one, and it reports a failure
     /// by leaving the boundary alone — a call whose result is invisible cannot be
     /// repaired here, and `crate::orphans` cleans up afterwards.
-    fn widen(&self, requested_start: MsgRef, requested_end: MsgRef) -> (MsgRef, MsgRef) {
-        let position = |r: MsgRef| -> Option<usize> {
-            let id = self.state.refs.raw_of(r)?;
-            self.last_shapes.iter().position(|(x, _)| x == id)
-        };
+    fn widen(&self, index: usize, requested: MsgRef) -> (MsgRef, MsgRef) {
         let ref_at = |pos: usize| -> Option<MsgRef> {
             self.state.refs.ref_of(&self.last_shapes.get(pos)?.0)
         };
 
-        let mut start = requested_start;
-        let mut end = requested_end;
+        let mut start = requested;
+        let mut end = requested;
 
-        if let Some(mut i) = position(start) {
+        {
+            let mut i = index;
             match &self.last_shapes[i].1 {
                 Shape::Result(call) => {
                     while i > 0 {
@@ -919,7 +1027,8 @@ impl Session {
             }
         }
 
-        if let Some(mut i) = position(end) {
+        {
+            let mut i = index;
             match &self.last_shapes[i].1 {
                 Shape::Call(call) => {
                     while i + 1 < self.last_shapes.len() {
@@ -953,7 +1062,9 @@ impl Session {
 
         (start, end)
     }
+}
 
+impl Session {
     fn coverage_bounds(&self, ids: &[MessageId]) -> Option<(MsgRef, MsgRef)> {
         let mut refs = ids.iter().filter_map(|id| self.state.refs.ref_of(id));
         let first = refs.next()?;
@@ -1458,6 +1569,52 @@ mod tests {
                 )
             })
             .collect()
+    }
+
+    #[test]
+    fn each_recommended_range_applies_even_when_a_result_arrives_in_another_turn() {
+        let mut cfg = Config::new(200_000);
+        cfg.preserve_recent_messages = 0;
+        cfg.preserve_recent_tokens = 0;
+        let mut s = Session::new(cfg).with_estimator(CharsAsTokens);
+        let messages = [
+            Message::reasoning("think", Role::Assistant, "r".repeat(6_000)),
+            Message::tool_call("c1", "read", "one", "{}"),
+            Message::tool_call("c2", "read", "two", "{}"),
+            Message::tool_result("r1", "read", "one", "first"),
+            Message::text("u", Role::User, "u".repeat(6_000)),
+            Message::tool_result("r2", "read", "two", "late"),
+        ];
+        let turn = s.process_turn(TurnInput {
+            messages: &messages,
+            token_count: 160_000,
+            render: RenderStrategy::None,
+            now: 1,
+        });
+        let submit = |start, end| {
+            s.fork().apply_compression(CompressRequest {
+                ranges: vec![RequestedRange {
+                    start: Boundary::Message(start),
+                    end: Boundary::Message(end),
+                    topic: None,
+                    summary: "The user asked for the results of two parallel file reads.".into(),
+                }],
+                call_id: None,
+                now: 2,
+            })
+        };
+        // The first unit loses the second call, then the reasoning burst and first pair.
+        assert!(!submit(MsgRef::new(1).unwrap(), MsgRef::new(4).unwrap()).is_ok());
+        for r in &turn.ranges {
+            let applied = submit(r.start, r.end);
+            assert_eq!(applied.blocks.len(), 1, "{r:?}: {applied:?}");
+        }
+        assert_eq!(turn.ranges.len(), 1);
+        assert_eq!(turn.ranges[0].start.index(), 5);
+        let nudge = turn.nudge.unwrap();
+        assert_eq!(nudge.ranges, turn.ranges);
+        assert_eq!(nudge.breakdown.pending_t1, turn.ranges[0].tokens);
+        assert_eq!(s.status().blocks, 0);
     }
 
     #[test]

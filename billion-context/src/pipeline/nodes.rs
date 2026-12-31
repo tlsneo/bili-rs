@@ -484,7 +484,6 @@ pub struct Recommend;
 /// One message the fold may take.
 #[derive(Clone)]
 struct Info {
-    id: crate::ids::MessageId,
     msg_ref: crate::ids::MsgRef,
     tokens: u32,
     chars: usize,
@@ -602,7 +601,7 @@ impl Node for Recommend {
             // *content* all the same: the reference advertises every unprotected
             // message and lets the pairing invariant keep each call with its
             // result. Making a call a hole instead is what silently broke tool
-            // folding — `integrity_withdrawals` then sees both halves of every
+            // folding — the integrity check then sees both halves of every
             // pair as split apart, withdraws every tool result, and a tool-heavy
             // transcript reports almost nothing compressible even though it is
             // exactly the transcript that most needs folding.
@@ -618,7 +617,6 @@ impl Node for Recommend {
                 continue;
             };
             compressible.push(Info {
-                id: msg.id.clone(),
                 msg_ref,
                 // The snapshot keeps a rendered session's numbers stable across
                 // turns; without rendering there is nothing to keep stable, so
@@ -645,14 +643,24 @@ impl Node for Recommend {
         //    would fold while one of its calls survives, or a split call/result
         //    pair. Each withdrawn message becomes a hole for the same reason —
         //    otherwise the range would be advertised and then refused.
-        let folded: HashSet<crate::ids::MessageId> =
-            compressible.iter().map(|i| i.id.clone()).collect();
-        let withdrawn = crate::recommend::integrity_withdrawals(io.messages, &folded);
+        if compressible.is_empty() {
+            io.effects.ranges.clear();
+            return;
+        }
+        let input = crate::session::FoldInput::new(io.messages);
+        let view = crate::session::FoldView::new(io.state, &input, &protected);
+        let mut selected = vec![false; io.messages.len()];
+        for info in &compressible {
+            selected[info.index] = true;
+        }
+        let withdrawn = view
+            .integrity
+            .withdrawals(0..selected.len(), |i| selected[i]);
         if !withdrawn.is_empty() {
             let mut kept: Vec<Info> = Vec::with_capacity(compressible.len());
             let mut pending_gap = false;
             for mut info in compressible {
-                if withdrawn.contains(&info.id) {
+                if withdrawn.contains(&info.index) {
                     pending_gap = true;
                     continue;
                 }
@@ -765,10 +773,9 @@ impl Node for Recommend {
             }
         }
 
-        // 5. Screen. A unit whose span no longer owns a foldable message would
-        //    be refused by `apply_compression`, and advertising it starts an
-        //    advertise/reject loop that never terminates.
-        ranges.retain(|r| crate::recommend::span_owns_foldable(io.state, r.start, r.end));
+        // 5. The global check can pair messages in different batches. Screen
+        //    each final offer as a standalone submission, without re-merging.
+        ranges.retain(|r| view.can_fold(r));
 
         io.effects.ranges = ranges;
     }

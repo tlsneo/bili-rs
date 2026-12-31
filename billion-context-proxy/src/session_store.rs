@@ -1316,6 +1316,9 @@ impl Store {
     ) -> Prepared {
         let context_limit = entry.context_limit;
         let now = now_ms();
+        if let Some(min) = entry.min_compress_range {
+            entry.session.set_min_compress_range(min);
+        }
 
         // The host may resend the original, unpruned conversation. Re-apply
         // already stored stubs first; this is request assembly, not a new prune.
@@ -3603,22 +3606,24 @@ fn render_message(message: &Message) -> String {
     format!("[{}] {role}: {body}", message.id)
 }
 
+/// Stable refs name the endpoints, not the positions of messages between them.
+fn message_span(entry: &Entry, start: MsgRef, end: MsgRef) -> Option<&[Message]> {
+    let position = |r| {
+        let id = entry.session.state().refs.raw_of(r)?;
+        entry.last_messages.iter().position(|m| &m.id == id)
+    };
+    let (a, b) = (position(start)?, position(end)?);
+    Some(&entry.last_messages[a.min(b)..=a.max(b)])
+}
+
 /// The raw text of one contiguous range, for the external summarizer chain.
-///
-/// Assigned refs survive edits and compaction; positions do not.
 fn message_slice_text(entry: &Entry, start: &Boundary, end: &Boundary) -> Option<String> {
     let (Boundary::Message(start), Boundary::Message(end)) = (start, end) else {
         return None;
     };
-    if start.index() == 0 || end.index() < start.index() {
-        return None;
-    }
     let mut text = String::new();
-    for message in &entry.last_messages {
-        let Some(reference) = entry.session.state().refs.ref_of(&message.id) else {
-            continue;
-        };
-        if reference < *start || reference > *end {
+    for message in message_span(entry, *start, *end)? {
+        if entry.session.state().refs.ref_of(&message.id).is_none() {
             continue;
         }
         text.push_str(&render_message(message));
@@ -3941,22 +3946,21 @@ fn normalized_spec_key(ranges: &[RequestedRange]) -> String {
 }
 
 fn message_range_chars(entry: &Entry, ranges: &[RequestedRange]) -> Option<usize> {
+    let refs = &entry.session.state().refs;
     let mut total = 0usize;
     for range in ranges {
         let (Boundary::Message(start), Boundary::Message(end)) = (&range.start, &range.end) else {
             return None;
         };
-        if start.index() == 0 || end.index() < start.index() {
-            return None;
-        }
         if entry.session.already_folded(range) {
             continue;
         }
-        for message in &entry.last_messages {
-            let Some(reference) = entry.session.state().refs.ref_of(&message.id) else {
-                continue;
-            };
-            if message.summary_of_block.is_none() && reference >= *start && reference <= *end {
+        let Some(span) = message_span(entry, *start, *end) else {
+            // A stale range must not bypass the size gate for its valid siblings.
+            continue;
+        };
+        for message in span {
+            if message.summary_of_block.is_none() && refs.ref_of(&message.id).is_some() {
                 total += content_chars(&message.content);
             }
         }
@@ -7043,6 +7047,36 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn recommended_span_counts_inserted_messages_in_view_order() {
+        let store = Store::new();
+        let mut messages = vec![
+            Message::text("a", Role::Assistant, "before"),
+            Message::text("b", Role::Assistant, "after"),
+            Message::text("q", Role::User, "continue"),
+            Message::text("c", Role::Assistant, "recent"),
+            Message::text("d", Role::Assistant, "tail".repeat(8_000)),
+        ];
+        store
+            .prepare("insert", 200_000, &messages, 10_000, None)
+            .await;
+        // m6 appears between m1 and m2, and is the only reason the span clears the gate.
+        messages.insert(
+            1,
+            Message::text("new", Role::Assistant, "detail ".repeat(800)),
+        );
+        let turn = store
+            .prepare("insert", 200_000, &messages, 12_000, None)
+            .await;
+        let r = &turn.ranges[0];
+        assert_eq!((r.start.index(), r.end.index()), (1, 2));
+        let args = json!({"ranges": [{"start": r.start, "end": r.end, "summary": P3_SUMMARY}]});
+        let (_, inputs) = store.range_inputs("insert", &args).await.unwrap();
+        assert!(inputs[0].text.contains("detail "));
+        let (text, outcome, _) = store.tool("insert", 200_000, "compress", &args).await;
+        assert_eq!(outcome, Some("applied"), "{text}");
+    }
+
+    #[tokio::test]
     async fn model_policy_compress_knobs_reach_the_compress_path() {
         let (store, dir) = archive_test_store().await;
         let messages = six_long_messages();
@@ -7052,7 +7086,7 @@ mod tests {
             min_compress_range: Some(500_000),
             max_summary_length: Some(9_000),
         };
-        store
+        let turn = store
             .try_prepare(
                 "policy-live",
                 200_000,
@@ -7066,6 +7100,10 @@ mod tests {
             )
             .await
             .unwrap();
+        assert!(
+            turn.ranges.is_empty(),
+            "must not advertise below the policy minimum"
+        );
         let (text, outcome, _) = store
             .tool(
                 "policy-live",

@@ -59,7 +59,7 @@ pub(crate) fn is_summary_carrier(m: &Message) -> bool {
 
 /// Reasoning runs and their following assistant bursts. The pair pass below
 /// also withdraws the results of any calls we leave visible here.
-fn turn_groups(messages: &[(MessageId, Shape)]) -> Vec<&[(MessageId, Shape)]> {
+fn turn_groups(messages: &[(MessageId, Shape)]) -> Vec<std::ops::Range<usize>> {
     let mut groups = Vec::new();
 
     let mut i = 0;
@@ -78,7 +78,7 @@ fn turn_groups(messages: &[(MessageId, Shape)]) -> Vec<&[(MessageId, Shape)]> {
             i += 1;
         }
         if has_call {
-            groups.push(&messages[start..i]);
+            groups.push(start..i);
         }
     }
     groups
@@ -86,82 +86,81 @@ fn turn_groups(messages: &[(MessageId, Shape)]) -> Vec<&[(MessageId, Shape)]> {
 
 // ─── Fold integrity ───────────────────────────────────────────────────────────
 
-/// The ids a fold must leave visible, given the ids it would remove.
-///
-/// * **INV1** — a surviving assistant tool-call must keep its reasoning run, so
-///   a turn whose reasoning folds while one of its calls stays visible is
-///   withdrawn whole.
-/// * **INV2** — a call and its result are one exchange: a pair the fold would
-///   split is withdrawn together.
-///
-/// The invariants feed each other (withdrawing a call for INV2 can strand a
-/// reasoning run for INV1, and vice versa), so this repeats until nothing
-/// changes. The reverse stays allowed: reasoning and text may survive while the
-/// call and result fold — that leaves a valid stream.
-pub(crate) fn integrity_withdrawals(
-    messages: &[Message],
-    folded: &HashSet<MessageId>,
-) -> HashSet<MessageId> {
-    // Both invariants require a call. Prose alone needs no grouping or id sets.
-    if !messages.iter().any(is_tool_call) {
-        return HashSet::new();
-    }
-    let shapes: Vec<_> = messages
-        .iter()
-        .map(|m| (m.id.clone(), Shape::of(m)))
-        .collect();
-    shape_withdrawals(&shapes, folded)
+/// Index once per view. Only pairs touching a fold and turns whose reasoning
+/// would fold can cause a withdrawal, even when results arrive much later.
+pub(crate) struct Integrity<'a> {
+    messages: &'a [(MessageId, Shape)],
+    partners: Vec<Vec<usize>>,
+    groups: Vec<std::ops::Range<usize>>,
 }
 
-// A delayed compress has only the shapes of the last projection, not the bodies.
-pub(crate) fn shape_withdrawals(
-    messages: &[(MessageId, Shape)],
-    folded: &HashSet<MessageId>,
-) -> HashSet<MessageId> {
-    let mut calls = Vec::new();
-    let mut results = HashMap::new();
-    for (id, shape) in messages {
-        match shape {
-            Shape::Call(call) => calls.push((id, call)),
-            Shape::Result(call) => {
-                results.entry(call).or_insert(id);
-            }
-            _ => {}
-        }
-    }
-    let groups = turn_groups(messages);
-    let mut withdrawn = HashSet::new();
-    loop {
-        let before = withdrawn.len();
-
-        for &(id, call) in &calls {
-            let Some(&result) = results.get(call) else {
-                continue;
-            };
-            let inside = |id: &MessageId| folded.contains(id) && !withdrawn.contains(id);
-            if inside(id) != inside(result) {
-                withdrawn.insert(id.clone());
-                withdrawn.insert(result.clone());
+impl<'a> Integrity<'a> {
+    pub(crate) fn new(messages: &'a [(MessageId, Shape)]) -> Self {
+        let mut results = HashMap::new();
+        for (i, (_, shape)) in messages.iter().enumerate() {
+            if let Shape::Result(call) = shape {
+                results.entry(call).or_insert(i);
             }
         }
-        for group in &groups {
-            let inside = |id: &MessageId| folded.contains(id) && !withdrawn.contains(id);
-            if group
-                .iter()
-                .any(|(id, s)| matches!(s, Shape::Reasoning) && inside(id))
-                && group
-                    .iter()
-                    .any(|(id, s)| matches!(s, Shape::Call(_)) && !inside(id))
-            {
-                withdrawn.extend(group.iter().map(|(id, _)| id.clone()));
+        let mut partners = Vec::new();
+        if !results.is_empty() {
+            partners.resize_with(messages.len(), Vec::new);
+            for (i, (_, shape)) in messages.iter().enumerate() {
+                if let Shape::Call(call) = shape {
+                    if let Some(&result) = results.get(call) {
+                        partners[i].push(result);
+                        partners[result].push(i);
+                    }
+                }
             }
         }
-        if before == withdrawn.len() {
-            break;
+        Self {
+            messages,
+            partners,
+            groups: turn_groups(messages),
         }
     }
 
-    withdrawn
+    // A split pair can strand reasoning, and withdrawing a turn can split
+    // another pair. Repeat until stable. Keeping reasoning alone is allowed.
+    pub(crate) fn withdrawals(
+        &self,
+        span: std::ops::Range<usize>,
+        folded: impl Fn(usize) -> bool,
+    ) -> HashSet<usize> {
+        let mut withdrawn = HashSet::new();
+        let first = self.groups.partition_point(|g| g.end <= span.start);
+        let last = self.groups.partition_point(|g| g.start < span.end);
+        loop {
+            let before = withdrawn.len();
+            if !self.partners.is_empty() {
+                for i in span.clone() {
+                    let partners = &self.partners[i];
+                    if !partners.is_empty()
+                        && folded(i)
+                        && partners
+                            .iter()
+                            .any(|&p| !folded(p) || withdrawn.contains(&p))
+                    {
+                        withdrawn.insert(i);
+                    }
+                }
+            }
+            for group in &self.groups[first..last] {
+                let inside = |i| folded(i) && !withdrawn.contains(&i);
+                let folds_reasoning =
+                    |i: usize| matches!(self.messages[i].1, Shape::Reasoning) && inside(i);
+                let keeps_call =
+                    |i: usize| matches!(self.messages[i].1, Shape::Call(_)) && !inside(i);
+                if group.clone().any(folds_reasoning) && group.clone().any(keeps_call) {
+                    withdrawn.extend(group.clone());
+                }
+            }
+            if before == withdrawn.len() {
+                return withdrawn;
+            }
+        }
+    }
 }
 
 // ─── Protection ───────────────────────────────────────────────────────────────
@@ -273,32 +272,4 @@ pub(crate) fn protected_refs(
     }
 
     result
-}
-
-// ─── Foldability screening ────────────────────────────────────────────────────
-
-/// True when the span still owns at least one message a fold may take.
-///
-/// A unit that only spans already-covered or blocked refs would be refused by
-/// `apply_compression` ("holds no foldable message"), so advertising it starts
-/// an advertise/reject loop that never terminates. Screen with the same test
-/// the apply side uses.
-pub(crate) fn span_owns_foldable(
-    state: &State,
-    start: MsgRef,
-    end: MsgRef,
-) -> bool {
-    for index in start.index()..=end.index() {
-        let Some(r) = MsgRef::new(index) else {
-            continue;
-        };
-        let Some(id) = state.refs.raw_of(r) else {
-            continue;
-        };
-        if state.refs.is_blocked(id) || state.is_covered(id) {
-            continue;
-        }
-        return true;
-    }
-    false
 }
