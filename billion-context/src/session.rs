@@ -196,6 +196,49 @@ pub struct Session {
     reconcile: bool,
 }
 
+// Later ranges need to see earlier folds. Only stage block membership and ID allocation.
+struct FoldBatch {
+    first_new: usize,
+    next_block: u32,
+    next_run: u32,
+    owners: Option<HashMap<String, BlockId>>,
+    retired: Vec<usize>,
+    applied: Applied,
+}
+
+impl FoldBatch {
+    // #3322: only previously active blocks retired by this batch can lose coverage.
+    fn lost_coverage(&self, state: &State) -> usize {
+        if self.retired.is_empty() {
+            return 0;
+        }
+        let previous = || {
+            self.retired
+                .iter()
+                .flat_map(|&i| &state.blocks[i].effective)
+        };
+        // Normal merges append inherited IDs in retirement order. No archive scan or set needed.
+        let inherited = state.blocks[self.first_new..]
+            .iter()
+            .filter(|b| b.active)
+            .flat_map(|b| b.effective.iter().skip(b.direct.len()));
+        if previous().eq(inherited) {
+            return 0;
+        }
+        // Reordering, duplicates, or an unchanged sibling can still preserve every ID.
+        let mut missing: HashSet<_> = previous().collect();
+        for block in state.active_blocks() {
+            for id in &block.effective {
+                missing.remove(id);
+            }
+            if missing.is_empty() {
+                break;
+            }
+        }
+        missing.len()
+    }
+}
+
 struct FoldPlan {
     tier: Tier,
     direct: Vec<MessageId>,
@@ -572,10 +615,10 @@ impl Session {
 
     // -- folding -----------------------------------------------------------
 
-    /// Apply the model's compress request. Per-range outcomes, never all-or-
-    /// nothing: one stale ref must not throw away nine good ranges.
+    /// Stale refs fail individually. Losing previously folded coverage rejects the whole batch.
     pub fn apply_compression(&mut self, req: CompressRequest) -> Applied {
-        self.apply_compression_inner(req)
+        let batch = self.stage_compression(req);
+        self.commit_compression(batch)
     }
 
     /// Apply the model's compress request with a one-call summary ceiling.
@@ -591,7 +634,7 @@ impl Session {
     ) -> Applied {
         let previous = self.config.compress.max_summary_length;
         self.config.compress.max_summary_length = max_summary_length;
-        let applied = self.apply_compression_inner(req);
+        let applied = self.apply_compression(req);
         self.config.compress.max_summary_length = previous;
         applied
     }
@@ -610,17 +653,32 @@ impl Session {
         })
     }
 
-    fn apply_compression_inner(&mut self, req: CompressRequest) -> Applied {
+    fn stage_compression(&mut self, req: CompressRequest) -> FoldBatch {
+        let first_new = self.state.blocks.len();
+        let next_block = self.state.next_block;
+        let next_run = self.state.next_run;
+        let mut owners = None;
+        let mut retired = Vec::new();
         let mut blocks = Vec::new();
         let mut errors = Vec::new();
         let mut warnings = Vec::new();
         let mut tokens_compressed = 0u32;
 
         for range in req.ranges.iter() {
-            match self.apply_one(range, req.now, req.call_id.as_deref(), &mut warnings) {
-                Ok((block, tokens)) => {
-                    blocks.push(block);
-                    tokens_compressed = tokens_compressed.saturating_add(tokens);
+            match self.prepare_one(range, req.now, req.call_id.as_deref(), &mut warnings) {
+                Ok((block, absorb)) => {
+                    if blocks.is_empty() {
+                        owners = self.state.owners.take();
+                    }
+                    for i in absorb {
+                        self.state.blocks[i].active = false;
+                        if i < first_new {
+                            retired.push(i);
+                        }
+                    }
+                    blocks.push(block.id);
+                    tokens_compressed = tokens_compressed.saturating_add(block.compressed_tokens);
+                    self.state.blocks.push(block);
                 }
                 Err((RangeErrorKind::Consumed, _)) if self.already_folded(range) => {
                     warnings.push(format!(
@@ -637,13 +695,65 @@ impl Session {
             }
         }
 
-        if !blocks.is_empty() {
+        FoldBatch {
+            first_new,
+            next_block,
+            next_run,
+            owners,
+            retired,
+            applied: Applied {
+                partial: !blocks.is_empty() && !errors.is_empty(),
+                blocks,
+                errors,
+                warnings,
+                tokens_compressed,
+            },
+        }
+    }
+
+    fn commit_compression(&mut self, batch: FoldBatch) -> Applied {
+        let created = &self.state.blocks[batch.first_new..];
+        let lost = batch.lost_coverage(&self.state);
+        if lost > 0 {
+            let errors = created
+                .iter()
+                .filter_map(|b| b.span)
+                .map(|(start, end)| RangeError {
+                    start: boundary_label(start),
+                    end: boundary_label(end),
+                    kind: RangeErrorKind::CoverageRegression,
+                    detail: format!(
+                        "Nothing was folded: this batch would leave {lost} previously folded message(s) uncovered"
+                    ),
+                })
+                .collect();
+            self.state.blocks.truncate(batch.first_new);
+            for i in batch.retired {
+                self.state.blocks[i].active = true;
+            }
+            self.state.next_block = batch.next_block;
+            self.state.next_run = batch.next_run;
+            self.state.owners = batch.owners;
+            return Applied {
+                blocks: Vec::new(),
+                errors,
+                warnings: Vec::new(),
+                tokens_compressed: 0,
+                partial: false,
+            };
+        }
+        if !created.is_empty() {
+            // Don't index a fingerprint until the entire fold has passed validation.
+            for id in created.iter().flat_map(|b| &b.direct) {
+                if let Some(fingerprint) = self.last_view.get(id) {
+                    self.state.content_index.insert(*fingerprint, id.clone());
+                }
+            }
             // A fold just invalidated the cache from the lowest ref it touched, so
             // stranded compress exchanges at or after that point can be swept for
             // free — this is the only moment removal does not cost a prefix.
-            let sweep_from = blocks
+            let sweep_from = created
                 .iter()
-                .filter_map(|id| self.state.block(*id))
                 .filter_map(|block| match block.span {
                     Some((Boundary::Message(r), _)) => Some(r.index()),
                     _ => None,
@@ -652,8 +762,8 @@ impl Session {
             if let Some(from) = sweep_from {
                 self.state.pending_orphan_sweep_min_ref = Some(from);
             }
-            self.state.stats.compression_count += blocks.len() as u64;
-            self.state.stats.tokens_compressed += tokens_compressed as u64;
+            self.state.stats.compression_count += created.len() as u64;
+            self.state.stats.tokens_compressed += batch.applied.tokens_compressed as u64;
             // A fold that landed resets the nudge cadence: the next reminder
             // should be measured from the new, smaller baseline.
             self.state.nudge.baseline_tokens = 0;
@@ -663,13 +773,7 @@ impl Session {
             self.state.nudge.truncate_latch.clear();
         }
 
-        Applied {
-            partial: !blocks.is_empty() && !errors.is_empty(),
-            blocks,
-            errors,
-            warnings,
-            tokens_compressed,
-        }
+        batch.applied
     }
 }
 
@@ -1033,13 +1137,13 @@ struct ProjectedSpan {
 }
 
 impl Session {
-    fn apply_one(
+    fn prepare_one(
         &mut self,
         range: &RequestedRange,
         now: Timestamp,
         call_id: Option<&str>,
         warnings: &mut Vec<String>,
-    ) -> Result<(BlockId, u32), (RangeErrorKind, String)> {
+    ) -> Result<(Block, Vec<usize>), (RangeErrorKind, String)> {
         let FoldPlan {
             tier,
             direct,
@@ -1103,15 +1207,6 @@ impl Session {
             }
         }
 
-        // Index what this block is about to swallow, before the ids move into
-        // it. `prune` never sees these messages again, so this is the only
-        // point where the fingerprint mapping is known to be correct.
-        for id in &direct {
-            if let Some(fingerprint) = self.last_view.get(id) {
-                self.state.content_index.insert(*fingerprint, id.clone());
-            }
-        }
-
         let block = Block {
             id,
             run,
@@ -1131,12 +1226,7 @@ impl Session {
             span: Some(span),
             compress_call_id: call_id.map(str::to_owned),
         };
-        self.state.owners = None;
-        self.state.blocks.push(block);
-        for i in absorb {
-            self.state.blocks[i].active = false;
-        }
-        Ok((id, tokens))
+        Ok((block, absorb))
     }
 }
 
@@ -2149,6 +2239,69 @@ mod tests {
             }],
             now: 2,
         })
+    }
+
+    #[test]
+    fn coverage_regression_rolls_back_the_batch_unless_an_active_sibling_covers_the_id() {
+        let mut s = session();
+        let msgs = conversation(12, 2_000);
+        let turn = |s: &mut Session| {
+            s.process_turn(TurnInput {
+                messages: &msgs,
+                token_count: 500,
+                render: RenderStrategy::None,
+                now: 1,
+            })
+        };
+        turn(&mut s);
+        let old = Boundary::Block(fold_first_two(&mut s).blocks[0]);
+        let m = |n| Boundary::Message(MsgRef::new(n).unwrap());
+        let range = |start, end| RequestedRange {
+            start,
+            end,
+            topic: None,
+            summary: "The user chose the storage layout and confirmed the migration plan.".into(),
+        };
+        let request = |ranges| CompressRequest {
+            ranges,
+            call_id: None,
+            now: 2,
+        };
+        let second = s.apply_compression(request(vec![range(m(3), m(4))]));
+        assert!(second.is_ok(), "{second:?}");
+        turn(&mut s);
+        s.state.nudge.baseline_tokens = 321;
+        let before = s.state.clone();
+        let batch = request(vec![range(m(5), m(6)), range(old, old)]);
+        let corrupt = |s: &mut Session| {
+            let pending = s.stage_compression(batch.clone());
+            // TS #3322: lose just one inherited ID, without changing the count.
+            assert_eq!(s.state.blocks.len(), 4);
+            s.state.blocks[3].effective[1] = msgs[8].id.clone();
+            s.commit_compression(pending)
+        };
+        let refused = corrupt(&mut s);
+        assert!(refused.blocks.is_empty() && !refused.partial, "{refused:?}");
+        assert_eq!(refused.errors[0].kind.code(), "coverage_regression");
+        assert_eq!(refused.tokens_compressed, 0);
+        assert_eq!(s.state.blocks.len(), 2);
+        assert_eq!(s.state.covered_ids(), before.covered_ids());
+        assert_eq!(s.state.owners, before.owners);
+        assert_eq!(s.state.content_index, before.content_index);
+        assert_eq!(s.state.next_block, before.next_block);
+        assert_eq!(s.state.next_run, before.next_run);
+        assert_eq!(s.state.nudge.baseline_tokens, 321);
+        assert_eq!(s.state.stats.compression_count, 2);
+        assert_eq!(
+            s.state.pending_orphan_sweep_min_ref,
+            before.pending_orphan_sweep_min_ref
+        );
+
+        s.state_mut().blocks[1].effective.push(msgs[1].id.clone());
+        let accepted = corrupt(&mut s);
+        assert!(accepted.is_ok(), "{accepted:?}");
+        assert_eq!(accepted.blocks.len(), 2);
+        assert!(before.covered_ids().is_subset(&s.state.covered_ids()));
     }
 
     #[test]

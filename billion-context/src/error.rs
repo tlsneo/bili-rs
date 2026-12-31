@@ -16,6 +16,7 @@ pub enum RangeErrorKind {
     SummaryTooShort,
     SummaryTooLong,
     WouldSplitTurn,
+    CoverageRegression,
     ProtectedZone,
     /// The kernel has run out of block ids. Only reachable after millions of
     /// folds, but it must fail loudly rather than silently drop a range.
@@ -32,6 +33,7 @@ impl RangeErrorKind {
             RangeErrorKind::SummaryTooShort => "summary_too_short",
             RangeErrorKind::SummaryTooLong => "summary_too_long",
             RangeErrorKind::WouldSplitTurn => "would_split_turn",
+            RangeErrorKind::CoverageRegression => "coverage_regression",
             RangeErrorKind::ProtectedZone => "protected_zone",
             RangeErrorKind::Capacity => "capacity",
         }
@@ -48,6 +50,9 @@ impl RangeErrorKind {
             RangeErrorKind::SummaryTooShort => "write a summary that can stand in for the range",
             RangeErrorKind::SummaryTooLong => "shorten the summary",
             RangeErrorKind::WouldSplitTurn => "do not cut a tool call away from its result",
+            RangeErrorKind::CoverageRegression => {
+                "align ranges to whole turns, merge fewer blocks, or continue without folding"
+            }
             RangeErrorKind::ProtectedZone => "that range is protected; choose another",
             RangeErrorKind::Capacity => "fold fewer, larger ranges",
         }
@@ -93,6 +98,7 @@ mod tests {
             RangeErrorKind::SummaryTooShort,
             RangeErrorKind::SummaryTooLong,
             RangeErrorKind::WouldSplitTurn,
+            RangeErrorKind::CoverageRegression,
             RangeErrorKind::ProtectedZone,
             RangeErrorKind::Capacity,
         ];

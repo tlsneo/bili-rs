@@ -2319,7 +2319,6 @@ impl Store {
                             carried_chars += section.chars().count();
                             range.summary = augmented;
                         }
-                        entry.metrics.intent_anchors_carried += carried_turns;
                         // P3 §2.2 transaction markers: `start` before the kernel
                         // fold, `applied` right after it, `end` once the host-side
                         // bookkeeping (metrics, archives, receipts) is complete.
@@ -2400,7 +2399,8 @@ impl Store {
                             SUMMARY_MAX_CHARS_CEIL
                         ));
                         }
-                        if carried_turns > 0 {
+                        if carried_turns > 0 && !applied.blocks.is_empty() {
+                            entry.metrics.intent_anchors_carried += carried_turns;
                             text.push_str(&format!(
                             "\n[host-carried user intent: {carried_turns} user turn(s) inside the folded span, {carried_chars} chars appended because the summary did not cite them]"
                         ));
@@ -4851,6 +4851,18 @@ mod tests {
             .prepare("carry-live", 200_000, &converted.messages, 12_000, None)
             .await;
         let summary = "- Folded the export run: the ledger wrote three rows and the new store path was exercised end to end.";
+        // Preparing a user quote is not a carry if the kernel rejects the batch.
+        let (text, outcome, _) = store
+            .tool(
+                "carry-live",
+                200_000,
+                "compress",
+                &json!({"ranges": [{"start": "m00001", "end": "m99999", "summary": summary}]}),
+            )
+            .await;
+        assert_eq!(outcome, Some("refused"), "{text}");
+        assert!(!text.contains("host-carried"), "{text}");
+
         let (text, outcome, blocks) = store
             .tool(
                 "carry-live",
