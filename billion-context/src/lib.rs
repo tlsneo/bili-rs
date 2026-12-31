@@ -13,9 +13,9 @@
 //! 2. **`Engine`/`Session` split.** One session per conversation, `&mut` to
 //!    change it. Cross-thread misuse becomes a compile error instead of a
 //!    corrupted ref map.
-//! 3. **Batch operations report partial success.** [`Session::apply_compression`]
-//!    returns per-range outcomes, not `Result<_, E>`: one stale ref must never
-//!    discard nine good ranges.
+//! 3. **Fold candidates commit together.** [`Session::apply_compression`]
+//!    skips stale or protected ranges, but validation and application errors
+//!    leave the entire batch uncommitted.
 //! 4. **Refs are the wire contract.** `m00001` / `b1` are allocated once and
 //!    never reused. They are the only identifiers a model may cite.
 //!
@@ -233,6 +233,7 @@ mod integration_tests {
     fn resent_originals_are_reconciled_not_double_counted() {
         let mut config = Config::new(8_000);
         config.preserve_recent_messages = 1;
+        config.preserve_recent_tokens = 4;
         let mut session = Session::new(config).with_estimator(CharsAsTokens);
 
         let history = vec![

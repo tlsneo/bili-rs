@@ -284,7 +284,7 @@ impl State {
 
     pub fn allocate_block(&mut self) -> Option<BlockId> {
         let id = BlockId::new(self.next_block)?;
-        self.next_block += 1;
+        self.next_block = self.next_block.checked_add(1)?;
         Some(id)
     }
 

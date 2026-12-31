@@ -121,6 +121,39 @@ impl<'a> Integrity<'a> {
         }
     }
 
+    // #5919: close only the broken exchanges owned by this merge, never an unrelated old split.
+    pub(crate) fn missing_partners(
+        &self,
+        owned: &HashSet<usize>,
+        covered: &HashSet<usize>,
+    ) -> Vec<usize> {
+        let mut turn = owned.clone();
+        for group in &self.groups {
+            if group
+                .clone()
+                .any(|i| owned.contains(&i) && matches!(self.messages[i].1, Shape::Reasoning))
+            {
+                turn.extend(
+                    group
+                        .clone()
+                        .filter(|&i| matches!(self.messages[i].1, Shape::Call(_))),
+                );
+            }
+        }
+        let mut missing = Vec::new();
+        for i in turn {
+            if !covered.contains(&i) {
+                missing.push(i);
+            }
+            if let Some(pair) = self.partners.get(i) {
+                missing.extend(pair.iter().filter(|p| !covered.contains(p)));
+            }
+        }
+        missing.sort_unstable();
+        missing.dedup();
+        missing
+    }
+
     // A split pair can strand reasoning, and withdrawing a turn can split
     // another pair. Repeat until stable. Keeping reasoning alone is allowed.
     pub(crate) fn withdrawals(

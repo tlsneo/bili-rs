@@ -2413,7 +2413,7 @@ impl Store {
                         let outcome = match (applied.blocks.is_empty(), applied.errors.is_empty()) {
                             (true, true) => {
                                 if entry.breaker.armed(now) {
-                                    text = "Already folded. No new block; do not resend. Continue the task.".into();
+                                    text = "No new block; do not resend. Continue the task.".into();
                                 }
                                 "success"
                             }
@@ -4200,11 +4200,8 @@ fn compress_range_from_entry(entry: &Value) -> Option<Value> {
         .or_else(|| entry.get("end"))
         .and_then(Value::as_str)
         .map(str::to_string);
-    let summary = entry
-        .get("summary")
-        .and_then(Value::as_str)
-        .map(str::to_string);
-    let (Some(start), Some(end), Some(summary)) = (start, end, summary) else {
+    let summary = entry.get("summary").and_then(Value::as_str).unwrap_or_default();
+    let (Some(start), Some(end)) = (start, end) else {
         return None;
     };
     let mut range = serde_json::json!({"start": start, "end": end, "summary": summary});
@@ -4244,17 +4241,13 @@ fn compress_ranges_from_line_form(text: &str) -> Vec<Value> {
 }
 
 /// One line-form block: header refs (+ optional topic) on the first line, the
-/// summary verbatim on the remaining lines. A block without summary text is
-/// dropped rather than guessed — an empty block would fold messages into
-/// nothing.
+/// summary verbatim on the remaining lines. Preserve empty summaries so the
+/// parser rejects the batch rather than silently folding just its siblings.
 fn compress_range_from_line(block: &str) -> Option<Value> {
     let mut lines = block.lines();
     let head = lines.next()?.trim();
     let summary = lines.collect::<Vec<_>>().join("\n");
     let summary = summary.trim();
-    if summary.is_empty() {
-        return None;
-    }
     let refs = refs_in_header(head)?;
     let topic = head.get(refs.after..).unwrap_or("").trim();
     let mut range = serde_json::json!({"start": refs.start, "end": refs.end, "summary": summary});
@@ -4454,14 +4447,15 @@ mod tests {
 
     #[tokio::test]
     async fn compress_line_form_without_bounds_or_summary_is_not_guessed() {
-        // No refs header → no bounds; a header without summary → nothing to
-        // fold. Both stay unparsed so the tool reports the shape instead of
-        // folding the wrong span.
+        // Missing bounds cannot be inferred; empty summaries must reach validation.
         let no_header =
             normalize_compress_args(&json!({"content": "一段散文，没有 ref 头。\n更多散文。"}));
         assert!(no_header.get("ranges").is_none());
-        let header_only = normalize_compress_args(&json!({"content": "m00150–m00220 只有头"}));
-        assert!(header_only.get("ranges").is_none());
+        assert!(parse_compress_args(&json!({"content": "m00150–m00220 只有头"})).is_err());
+        assert!(parse_compress_args(&json!({"content": [
+            {"startId":"m1", "endId":"m2", "summary":"valid"},
+            {"startId":"m3", "endId":"m4"}
+        ]})).is_err());
         let unknown_divider = normalize_compress_args(&json!({"content": "m00150 x m00220\n摘要"}));
         assert!(
             unknown_divider.get("ranges").is_none(),
@@ -4852,7 +4846,8 @@ mod tests {
                 {"role": "assistant", "content": [{"type": "text", "text": long}]}
             ]
         });
-        let converted = crate::anthropic::to_core(&body).expect("valid test fixture");
+        let mut converted = crate::anthropic::to_core(&body).expect("valid test fixture");
+        converted.messages.extend(recent_tail());
         let store = Store::new();
         store
             .prepare("carry-live", 200_000, &converted.messages, 12_000, None)
@@ -4922,7 +4917,8 @@ mod tests {
                 {"role": "assistant", "content": [{"type": "text", "text": long}]}
             ]
         });
-        let converted = crate::anthropic::to_core(&body).expect("valid test fixture");
+        let mut converted = crate::anthropic::to_core(&body).expect("valid test fixture");
+        converted.messages.extend(recent_tail());
         let store = Store::new();
         store
             .prepare("cite-live", 200_000, &converted.messages, 12_000, None)
@@ -6273,6 +6269,15 @@ mod tests {
         (Store::with_dir(dir.clone()).await, dir)
     }
 
+    // Keep the history under test outside both recent-message and recent-token protection.
+    fn recent_tail() -> [Message; 3] {
+        [
+            Message::text("log", Role::Assistant, "log entry. ".repeat(2000)),
+            Message::text("reply", Role::Assistant, "Checked"),
+            Message::text("last", Role::User, "Continue"),
+        ]
+    }
+
     fn six_long_messages() -> Vec<Message> {
         let long = "The archive explains the deployment constraint in detail. ".repeat(90);
         let body = json!({
@@ -6324,7 +6329,8 @@ mod tests {
     #[tokio::test]
     async fn append_replays_after_restart_and_decompression_restores_the_originals() {
         let (store, dir) = archive_test_store().await;
-        let messages = six_long_messages();
+        let mut messages = six_long_messages();
+        messages.extend(recent_tail());
         let args = json!({"ranges": [{"start":"m00002", "end":"m00003", "summary":P3_SUMMARY}]});
         store.prepare("s", 200_000, &messages, 30_000, None).await;
         assert_eq!(
@@ -6366,8 +6372,8 @@ mod tests {
                 .refs
                 .ref_of(&delta[1].id)
                 .unwrap()
-                .index(),
-            8
+                .index() as usize,
+            messages.len() + delta.len()
         );
         drop(store);
         std::fs::remove_dir_all(dir).unwrap();
@@ -6531,6 +6537,7 @@ mod tests {
     async fn verified_resend_keeps_a_fold_until_a_covered_message_changes() {
         let (store, dir) = archive_test_store().await;
         let mut messages = six_long_messages();
+        messages.extend(recent_tail());
         store.prepare("s", 200_000, &messages, 30_000, None).await;
         let args = json!({"ranges": [{"start": "m00002", "end": "m00003", "summary": P3_SUMMARY}]});
         assert_eq!(
@@ -6946,7 +6953,8 @@ mod tests {
     #[tokio::test]
     async fn speculation_folds_consumed_blocks_only_when_the_generation_still_matches() {
         let (store, dir) = archive_test_store().await;
-        let messages = six_long_messages();
+        let mut messages = six_long_messages();
+        messages.extend(recent_tail());
         store
             .prepare(
                 "spec-live",

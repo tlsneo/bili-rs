@@ -49,9 +49,15 @@ impl RangeErrorKind {
             RangeErrorKind::UnknownRef => "that ref is not in this view; pick one that is",
             RangeErrorKind::Consumed => "that content is already folded; fold something else",
             RangeErrorKind::TooSmall => "pick a larger contiguous range",
-            RangeErrorKind::SummaryTooShort => "write a summary that can stand in for the range",
-            RangeErrorKind::SummaryTooLong => "shorten the summary",
-            RangeErrorKind::WouldSplitTurn => "do not cut a tool call away from its result",
+            RangeErrorKind::SummaryTooShort => {
+                "expand the summary with missing details before resubmitting the batch"
+            }
+            RangeErrorKind::SummaryTooLong => {
+                "shorten this summary or remove the range before resubmitting the batch"
+            }
+            RangeErrorKind::WouldSplitTurn => {
+                "keep tool calls and results together or drop this range, then resubmit the batch"
+            }
             RangeErrorKind::CoverageRegression => {
                 "align ranges to whole turns, merge fewer blocks, or continue without folding"
             }

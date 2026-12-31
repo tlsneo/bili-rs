@@ -565,6 +565,51 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn batch_refusal_survives_restart_and_protected_siblings_are_skipped() {
+        let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let store = Store::with_dir(dir.clone()).await;
+        store.pi_turn(breaker_turn("s")).await.unwrap().unwrap();
+        let batch = |middle: &str| {
+            let first = "a".repeat(50);
+            json!({
+                "content": format!("m00001–m00001\n{first}\nm00008–m00008\n{middle}\nm00002–m00002\nSecond."),
+                "summaryMaxChars": 60,
+            })
+        };
+        let bad = batch(&"b".repeat(61));
+        let refused = store
+            .dispatch("s", 200_000, "compress", &bad, Some("bad"), None)
+            .await;
+        assert_eq!(
+            (refused.1, refused.2),
+            (Some("refused"), Some(0)),
+            "{}",
+            refused.0
+        );
+        assert!(refused.0.contains("m00008") && refused.0.contains("summaryMaxChars"));
+        drop(store);
+        let store = Store::with_dir(dir.clone()).await;
+        let replay = store
+            .dispatch("s", 200_000, "compress", &bad, Some("bad"), None)
+            .await;
+        assert_eq!(replay, refused);
+        assert_eq!(store.pi_footer("s").await.unwrap().tokens, 0);
+        let (text, outcome, count) = store.tool("s", 200_000, "compress", &batch("")).await;
+        assert_eq!((outcome, count), (Some("refused"), Some(0)), "{text}");
+        let (text, outcome, count) = store
+            .tool("s", 200_000, "compress", &batch("Latest."))
+            .await;
+        assert_eq!((outcome, count), (Some("applied"), Some(2)), "{text}");
+        assert!(
+            text.contains("b1, b2") && text.contains("do not resend"),
+            "{text}"
+        );
+        assert_eq!(store.pi_footer("s").await.unwrap().tokens, 2500);
+        drop(store);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
     async fn net_shrink_checks_the_whole_batch_without_arming_the_breaker() {
         let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
         let store = Store::with_dir(dir.clone()).await;
@@ -718,7 +763,7 @@ mod tests {
         let args = json!({"content":format!("m00001–m00010 history\n{}", "summary ".repeat(20))});
         let mut original = turn("rewrite", "old");
         original.messages = (1..=16)
-            .map(|i| Message::text(format!("old{i}"), Role::Assistant, "old ".repeat(200)))
+            .map(|i| Message::text(format!("old{i}"), Role::Assistant, "old ".repeat(1000)))
             .collect();
         store.pi_turn(original).await.unwrap();
         assert_eq!(
@@ -726,7 +771,7 @@ mod tests {
             Some("applied")
         );
         // A surviving original with a reminted ID is not evidence of wholesale loss.
-        let shifted = [Message::text("moved", Role::Assistant, "old ".repeat(200))];
+        let shifted = [Message::text("moved", Role::Assistant, "old ".repeat(1000))];
         let guard = store.lock_session("rewrite").await.unwrap();
         assert!(!guard.as_ref().unwrap().pi_folds_replaced(&shifted));
         drop(guard);
@@ -792,6 +837,8 @@ mod tests {
             messages: vec![
                 Message::text("a", Role::User, "Check the config"),
                 Message::text("b", Role::Assistant, "Config details. ".repeat(400)),
+                Message::text("log", Role::Assistant, "Log entry. ".repeat(2000)),
+                Message::text("reply", Role::Assistant, "Checked"),
                 Message::text("c", Role::User, "Continue"),
             ],
         };

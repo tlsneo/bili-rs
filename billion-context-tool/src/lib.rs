@@ -59,7 +59,8 @@ pub fn compress_definition() -> Value {
             "Fold a contiguous span by passing its first and last ref. ",
             "The originals disappear from the next turn but the refs stay valid: ",
             "a later turn can cite the summary, and the host can still retrieve it. ",
-            "Stale ranges can be skipped. The remaining ranges must shrink the ",
+            "Stale or protected ranges can be skipped. Fix or remove invalid summaries before retrying the batch. ",
+            "The remaining ranges must shrink the ",
             "context in total or nothing is folded. ",
             "Only fold text you have already read and can summarize without losing ",
             "anything you will need later."
@@ -94,9 +95,10 @@ pub fn compress_definition() -> Value {
                             },
                             "summary": {
                                 "type": "string",
-                                "minLength": 50,
+                                "minLength": 1,
                                 "description": concat!(
-                                    "Standalone replacement text. Keep decisions, their reasons, ",
+                                    "Standalone replacement text. The minimum length applies to all candidate summaries combined. ",
+                                    "Keep decisions, their reasons, ",
                                     "exact paths, identifiers, numbers and error strings. ",
                                     "Drop pleasantries and repetition. "
                                 )

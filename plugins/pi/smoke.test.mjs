@@ -43,13 +43,15 @@ async function runPi(t, scenario, maxTokens = 2048) {
       res.writeHead(400, { "content-type": "application/json" });
       return res.end(JSON.stringify({ error: { message: "This model's maximum context length is 32000 tokens. However, you requested 42000 tokens." } }));
     }
-    const call = scenario !== "manual" ? null : n === 2 ? ["compress", { content: `m00002–m00002 config\n${summary}` }]
-      : n === 3 ? ["decompress", { blockId: "b1" }] : null;
+    const call = scenario !== "manual" ? null : n === 3 || n === 4 ? ["compress", {
+      content: `m00002–m00002 config\n${summary}\nm00004–m00004 recent\n${n === 3 ? "x".repeat(20_001) : "Review complete."}`,
+    }] : n === 5 ? ["decompress", { blockId: "b1" }] : null;
     // Cross Pi's automatic compaction threshold before the next process resumes.
     const delta = call ? {
       tool_calls: [{ index: 0, type: "function", id: `t${n}`,
         function: { name: call[0], arguments: JSON.stringify(call[1]) } }],
-    } : { content: n === 1 ? "RAW_MARKER " + "source text. ".repeat(pinned ? 1 : 11_500)
+    } : { content: n === 1 ? "RAW_MARKER " + "source text. ".repeat(pinned ? 1 : scenario === "manual" ? 9_500 : 11_500)
+      : scenario === "manual" && n === 2 ? "finished RECENT_MARKER " + "review. ".repeat(2_600)
       : summarize ? (scenario === "invalid" ? "done" : summary) : "finished" };
     res.writeHead(200, { "content-type": "text/event-stream" });
     const send = choice => res.write(`data: ${JSON.stringify({ id: `r${n}`, model: "mock", choices: [{ index: 0, ...choice }] })}\n\n`);
@@ -66,7 +68,9 @@ async function runPi(t, scenario, maxTokens = 2048) {
     apiKey: "local", models: [{ id: "mock", contextWindow: 48_000, maxTokens }],
   } } }));
   const session = `${cwd}/chat.jsonl`;
-  for (const prompt of ["begin", pinned ? "continue " + "大".repeat(37_000) : "continue"]) {
+  const prompts = scenario === "manual" ? ["begin", "review", "continue"]
+    : ["begin", pinned ? "continue " + "大".repeat(37_000) : "continue"];
+  for (const prompt of prompts) {
     const run = promisify(execFile)("pi", ["--no-approve", "--no-builtin-tools", "--no-context-files",
       "--no-skills", "--no-mcp", "--provider", "local", "--model", "mock", "--session", session, "-p", prompt], { cwd, env });
     run.child.stdin.end();
@@ -89,12 +93,15 @@ async function runPi(t, scenario, maxTokens = 2048) {
 
 test("Pi folds and unfolds the model view without editing its session", async t => {
   const views = await runPi(t, "manual");
-  assert.equal(views.length, 4, "Pi must not send a separate native compaction request");
+  assert.equal(views.length, 6, "Pi must not send a separate native compaction request");
   assert.ok(views[0].tools.some(t => t.function.name === "compress"));
-  assert.match(JSON.stringify(views[1].messages), /m00002/);
-  assert.match(JSON.stringify(views[2].messages), /\[b1\].*Oceanmark/);
-  assert.doesNotMatch(JSON.stringify(views[2].messages), /RAW_MARKER/);
-  assert.match(JSON.stringify(views[3].messages), /RAW_MARKER/);
+  assert.match(JSON.stringify(views[2].messages), /m00002/);
+  assert.match(JSON.stringify(views[3].messages), /RAW_MARKER.*summary_too_long/);
+  const folded = JSON.stringify(views[4].messages);
+  assert.match(folded, /\[b1\].*Oceanmark/);
+  assert.match(folded, /RECENT_MARKER/);
+  assert.doesNotMatch(folded, /RAW_MARKER/);
+  assert.match(JSON.stringify(views[5].messages), /RAW_MARKER/);
 });
 
 test("an estimate alone cannot block a protected prompt with no safe fold", async t => {
