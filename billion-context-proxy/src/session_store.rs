@@ -312,6 +312,12 @@ struct FoldJournal {
     note: String,
 }
 
+#[derive(Serialize, Deserialize)]
+struct CompressFailure {
+    spec: String,
+    reason: String,
+}
+
 /// Compaction observability. Estimates and provider facts remain separate:
 /// `estimate_vs_provider_delta` is only accumulated when a provider context
 /// number is present, and is signed (`provider - estimate`).
@@ -548,6 +554,8 @@ pub struct Entry {
     pi_aliases: HashMap<MsgRef, MsgRef>,
     /// Recent exchanges for diagnostics. Durable receipts live outside the entry.
     fold_journal: Vec<FoldJournal>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    compress_failures: Vec<CompressFailure>,
     /// True only while the host is inside `apply_compression` for this entry.
     #[serde(skip)]
     fold_in_flight: bool,
@@ -623,9 +631,31 @@ impl Entry {
         self.pi_aliases.get(&r).copied().unwrap_or(r)
     }
 
-    fn credit_fold(&mut self, tokens: u32) {
+    fn credit_fold(&mut self, applied: &billion_context::Applied) {
+        if !applied.blocks.is_empty() {
+            self.compress_failures.clear();
+        }
         if self.protocol == "pi" {
-            self.pi_fold_credit = self.pi_fold_credit.saturating_add(tokens);
+            self.pi_fold_credit = self
+                .pi_fold_credit
+                .saturating_add(applied.tokens_compressed);
+        }
+    }
+
+    fn record_compress_failure(&mut self, spec: String, reason: &str, text: &mut String) {
+        let failures = &mut self.compress_failures;
+        let occurrences = failures.iter().filter(|f| f.spec == spec).count() + 1;
+        failures.push(CompressFailure {
+            spec,
+            reason: reason.to_owned(),
+        });
+        if failures.len() > 5 {
+            failures.remove(0);
+        }
+        if occurrences >= 2 {
+            text.push_str(&format!(
+                " [Repeat-failure guard: you have now requested this exact spec {occurrences} time(s) in this session and it keeps failing with the same error. Repeating it deterministically fails the same way until the visible context changes — do NOT re-issue it. Call acp_status and follow its current eligibility advice; continue the task if no eligible ranges remain.]"
+            ));
         }
     }
 
@@ -1016,6 +1046,7 @@ impl Store {
             fallback_last_requests: None,
             fold_archives: Vec::new(),
             fold_journal: Vec::new(),
+            compress_failures: Vec::new(),
             fold_in_flight: false,
             min_compress_range: None,
             max_summary_length: None,
@@ -1070,6 +1101,7 @@ impl Store {
             entry.fold_archives.clear();
             entry.pi_aliases.clear();
             entry.fold_journal.clear();
+            entry.compress_failures.clear();
             entry.fold_in_flight = false;
             entry.speculation = None;
             entry.speculation_in_flight = false;
@@ -1689,7 +1721,7 @@ impl Store {
                 // The host, not a tool call, asked for this fold.
                 call_id: None,
             });
-            entry.credit_fold(applied.tokens_compressed);
+            entry.credit_fold(&applied);
             let at_requests = entry.requests;
             let reason = format!("auto:{}", plan.reason);
             for block_id in &applied.blocks {
@@ -1977,7 +2009,7 @@ impl Store {
                 call_id: None,
             });
             entry.fold_in_flight = false;
-            entry.credit_fold(applied.tokens_compressed);
+            entry.credit_fold(&applied);
             let at_requests = entry.requests;
             for block_id in &applied.blocks {
                 if let Some(block) = entry.session.block(*block_id) {
@@ -2077,6 +2109,7 @@ impl Store {
                     let outcome = match outcome.as_str() {
                         "applied" => "applied",
                         "partial" => "partial",
+                        "refused" => "refused",
                         "success" => "success",
                         _ => return ("invalid tool receipt".into(), Some("storage_error"), None),
                     };
@@ -2132,10 +2165,11 @@ impl Store {
         } else {
             Vec::new()
         };
-        let result = (|| match name {
+        let mut failed_spec = None;
+        let mut result = (|| match name {
             "acp_compress" | "compress" => {
-                match tool::parse_compress(&normalize_compress_args(args)) {
-                    Ok(ranges) => {
+                match parse_compress_args(args) {
+                    Ok((ranges, reversed)) => {
                         let call_id = call_id.map(str::to_string);
                         // A speculative candidate holds a snapshot of the blocks it
                         // plans to fold; a foreground fold now would invalidate it.
@@ -2177,6 +2211,7 @@ impl Store {
                         // for THIS call only, so an over-long summary can still land
                         // instead of the whole batch being rejected (#7762).
                         let per_call_max = summary_max_chars(args);
+                        let spec = normalized_spec_key(&ranges);
                         let min = entry
                             .min_compress_range
                             .unwrap_or_else(|| entry.session.config().compress.min_compress_range);
@@ -2184,6 +2219,7 @@ impl Store {
                             && chars > 0
                             && chars < min
                         {
+                            failed_spec = Some((spec, "too_small", reversed));
                             return (
                                 format!(
                                     "[Compression FAILED: Total compressible content too small ({chars} chars across {} range(s), min {min}). Combine more messages into your range(s) to meet the threshold.]",
@@ -2199,6 +2235,7 @@ impl Store {
                         // Refuse before anything folds so the model can rewrite it.
                         if let Some((label, defect)) = first_summary_defect(&ranges) {
                             entry.metrics.summary_quality_refused += 1;
+                            failed_spec = Some((spec, "summary_quality", reversed));
                             return (
                                 format!(
                                     "[Compression FAILED: the summary for {label} {defect}. Nothing was folded. Rewrite it as dense bullets: what happened in the range, the decisions and their rationale, exact paths/errors, and an `Open objectives:` line for user requests that are still open.]"
@@ -2276,7 +2313,7 @@ impl Store {
                             },
                             max_summary,
                         );
-                        entry.credit_fold(applied.tokens_compressed);
+                        entry.credit_fold(&applied);
                         if let Some(journal) = entry.fold_journal.last_mut() {
                             journal.phase = "applied".to_string();
                             journal.blocks =
@@ -2338,6 +2375,7 @@ impl Store {
                             (false, true) => "applied",
                             (true, false) => {
                                 entry.metrics.fold_refused += 1;
+                                failed_spec = Some((spec, applied.errors[0].kind.code(), reversed));
                                 "refused"
                             }
                             (false, false) => {
@@ -2511,6 +2549,7 @@ impl Store {
                     entry.fold_archives.clear();
                     entry.pi_aliases.clear();
                     entry.fold_journal.clear();
+                    entry.compress_failures.clear();
                     entry.context_usage = None;
                     entry.pi_last_usage = None;
                     entry.pi_fold_credit = 0;
@@ -2677,13 +2716,21 @@ impl Store {
             }
             other => (format!("[unknown tool: {other}]"), Some("refused"), None),
         })();
+        // A recorded refusal mutates the session too: replay its receipt, not the strike.
+        let recorded_failure = failed_spec.is_some();
+        if let Some((spec, reason, reversed)) = failed_spec {
+            if reversed {
+                result.0.push_str(" Note: reversed message refs were normalized to ascending order before evaluation.");
+            }
+            entry.record_compress_failure(spec, reason, &mut result.0);
+        }
         count_read &= result.1 == Some("success") && !result.0.is_empty();
         if count_read {
             entry.session.state_mut().stats.retrieval_count += 1;
             entry.history.pending.op = operation;
         } else if write
             && let Some(mut op) = operation
-            && matches!(result.1, Some("success" | "applied" | "partial"))
+            && (recorded_failure || matches!(result.1, Some("success" | "applied" | "partial")))
         {
             op.result =
                 serde_json::to_vec(&result).expect("tool reply contains only strings and a count");
@@ -3113,7 +3160,7 @@ impl Store {
         key: &str,
         args: &Value,
     ) -> Option<(u64, Vec<crate::summarizer::RangeInput>)> {
-        let ranges = tool::parse_compress(&normalize_compress_args(args)).ok()?;
+        let (ranges, _) = parse_compress_args(args).ok()?;
         let guard = self.lock_session(key).await.ok()?;
         let entry = guard.as_ref()?;
         let mut inputs = Vec::new();
@@ -3357,6 +3404,7 @@ fn status_body(key: &str, entry: &Entry) -> Value {
         "foldTxn": {
             "recovered": entry.metrics.fold_journal_recovered,
             "busyRefused": entry.metrics.fold_busy_refused,
+            "recentFailures": entry.compress_failures,
             "idempotentReplays": entry.metrics.idempotent_replays,
             "open": entry.fold_journal.iter().filter(|journal| journal.phase != "end").count(),
             "recent": entry
@@ -3794,6 +3842,47 @@ pub fn apply_external_summaries(args: &Value, summaries: &[String]) -> Value {
         }
     }
     json!({ "ranges": rewritten })
+}
+
+// #1001: only message refs have a common numeric order. Block and mixed
+// ranges must reach the kernel in their submitted order.
+fn parse_compress_args(args: &Value) -> Result<(Vec<RequestedRange>, bool), tool::ToolError> {
+    let mut args = normalize_compress_args(args);
+    let mut reversed = false;
+    if let Some(ranges) = args.get_mut("ranges").and_then(Value::as_array_mut) {
+        for range in ranges {
+            if let Some(start) = range["start"].as_str().and_then(MsgRef::parse)
+                && let Some(end) = range["end"].as_str().and_then(MsgRef::parse)
+                && start > end
+            {
+                range["start"] = json!(end);
+                range["end"] = json!(start);
+                reversed = true;
+            }
+        }
+    }
+    Ok((tool::parse_compress(&args)?, reversed))
+}
+
+// #847: compare whole specs, not summaries, call IDs or the order of ranges.
+fn normalized_spec_key(ranges: &[RequestedRange]) -> String {
+    let number = |r| match r {
+        Boundary::Message(m) => m.index(),
+        Boundary::Block(b) => b.number(),
+    };
+    let mut spans: Vec<_> = ranges
+        .iter()
+        .map(|r| {
+            let (a, b) = (r.start, r.end);
+            if number(a) <= number(b) {
+                format!("{a}..{b}")
+            } else {
+                format!("{b}..{a}")
+            }
+        })
+        .collect();
+    spans.sort_unstable();
+    spans.join(",")
 }
 
 fn message_range_chars(entry: &Entry, ranges: &[RequestedRange]) -> Option<usize> {
@@ -4446,6 +4535,7 @@ mod tests {
             fallback_last_requests: None,
             fold_archives: Vec::new(),
             fold_journal: Vec::new(),
+            compress_failures: Vec::new(),
             fold_in_flight: false,
             min_compress_range: None,
             max_summary_length: None,
@@ -6491,6 +6581,31 @@ mod tests {
     // ---- P3: fold journal, busy guard, call_id idempotency --------------
 
     const P3_SUMMARY: &str = "- Folded the deployment run: three config rows moved, the rejected vendor choice and the exact path stay recorded.";
+
+    #[tokio::test]
+    async fn repeat_guard_matches_the_whole_batch_in_the_last_five_session_failures() {
+        let store = Store::new();
+        let batch =
+            json!({"content": format!("m00009–m00010\n{P3_SUMMARY}\nb25–b12\n{P3_SUMMARY}")});
+        let reordered = json!({"ranges": [
+            {"start":"b12", "end":"b25", "summary":P3_SUMMARY},
+            {"start":"m00009", "end":"m00010", "summary":format!("Updated: {P3_SUMMARY}")}
+        ]});
+        for (session, intervening) in [("a", 4), ("b", 5)] {
+            let (text, outcome, _) = store.tool(session, 200_000, "compress", &batch).await;
+            assert_eq!(outcome, Some("refused"), "{text}");
+            assert!(!text.contains("Repeat-failure guard"), "{text}");
+            for i in 1..=intervening {
+                let other = json!({"content": format!("b{i}–b{i}\n{P3_SUMMARY}")});
+                let (text, ..) = store.tool(session, 200_000, "compress", &other).await;
+                assert!(!text.contains("Repeat-failure guard"), "{text}");
+            }
+            let (text, ..) = store
+                .tool(session, 200_000, "acp_compress", &reordered)
+                .await;
+            assert_eq!(text.contains("2 time(s)"), intervening == 4, "{text}");
+        }
+    }
 
     fn open_journal(entry: &mut Entry, call_id: Option<String>) {
         entry.fold_journal.push(FoldJournal {

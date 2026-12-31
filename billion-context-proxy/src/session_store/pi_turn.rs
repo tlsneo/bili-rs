@@ -191,6 +191,76 @@ mod tests {
     use super::*;
 
     #[tokio::test]
+    async fn repeated_compress_failure_survives_restart_but_not_a_real_fold() {
+        let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let store = Store::with_dir(dir.clone()).await;
+        let turn = Turn {
+            conversation_id: "s".into(),
+            operation_id: "first".into(),
+            context_limit: 200_000,
+            model: "local".into(),
+            cursor: None,
+            messages: (1..=8)
+                .map(|i| {
+                    let len = if i <= 2 { 800 } else { 5000 };
+                    Message::text(format!("raw_{i}"), Role::Assistant, "x".repeat(len))
+                })
+                .collect(),
+        };
+        store.pi_turn(turn).await.unwrap().unwrap();
+        let args =
+            |span: &str| json!({"content": format!("{span} notes\n{}", "summary ".repeat(20))});
+        let small = args("m00001–m00002");
+        let first = store
+            .dispatch("s", 200_000, "compress", &small, Some("a"), None)
+            .await;
+        assert_eq!(first.1, Some("refused"));
+        assert!(first.0.contains("1600 chars") && !first.0.contains("Repeat-failure guard"));
+        drop(store);
+        let store = Store::with_dir(dir.clone()).await;
+        let status = store.status_json("s").await.unwrap();
+        assert_eq!(
+            status["foldTxn"]["recentFailures"],
+            json!([{"spec":"m00001..m00002", "reason":"too_small"}])
+        );
+        // Re-delivery is not a new model attempt.
+        assert_eq!(
+            store
+                .dispatch("s", 200_000, "compress", &small, Some("a"), None)
+                .await,
+            first
+        );
+        let reverse = args("m00002–m00001");
+        let (text, outcome, _) = store
+            .dispatch("s", 200_000, "compress", &reverse, Some("b"), None)
+            .await;
+        assert_eq!(outcome, Some("refused"));
+        for expected in [
+            "1600 chars",
+            "reversed",
+            "Repeat-failure guard",
+            "2 time(s)",
+            "do NOT re-issue",
+            "acp_status",
+        ] {
+            assert!(text.contains(expected), "{text}");
+        }
+        let fold = args("m00003–m00004");
+        let applied = store.tool("s", 200_000, "compress", &fold).await;
+        assert_eq!(applied.1, Some("applied"), "{}", applied.0);
+        assert_eq!(store.tool("s", 200_000, "compress", &small).await, first);
+        let (_, outcome, blocks) = store.tool("s", 200_000, "compress", &fold).await;
+        assert_eq!((outcome, blocks), (Some("success"), Some(0)));
+        let (again, ..) = store.tool("s", 200_000, "compress", &small).await;
+        assert!(
+            again.contains("2 time(s)"),
+            "a no-op must not clear failures: {again}"
+        );
+        drop(store);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
     async fn footer_keeps_totals_when_a_block_is_unfolded() {
         let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
         let mut store = Store::with_dir(dir.clone()).await;
