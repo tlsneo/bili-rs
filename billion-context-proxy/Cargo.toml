@@ -1,7 +1,7 @@
 [package]
 name = "billion-context-proxy"
 # The host ships with the Pi extension, independently of the library crates.
-version = "0.2.5"
+version = "0.2.6"
 description = "Rust host for billion-context: OpenAI/Anthropic proxy, plugin API and admin panel"
 edition.workspace = true
 rust-version.workspace = true

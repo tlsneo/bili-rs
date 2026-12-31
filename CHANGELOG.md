@@ -1,5 +1,13 @@
 # Changelog
 
+## Pi extension and proxy 0.2.6
+
+- Reserve output space and check the visible prompt before sending it. If needed, Pi can make separate, **billable** summary requests to the current model and retry a confirmed overflow once when Pi allows it. See [preflight and costs](plugins/pi/README.md#发送前预检与费用). Manual `/compact` remains available.
+- Check recommended ranges against the same rules used to fold them. Warn about repeated failures and pause routine reminders per session without blocking valid compression calls.
+- Fold in visible message order. Roll back batches that lose coverage, save no tokens or fail validation or execution. Stale or fully protected ranges can be skipped without losing valid siblings.
+- Exclude hidden exchanges from pressure estimates. Clean up failed compression exchanges on folds and shorten unambiguous older receipts without editing Pi history.
+- Improve [offline migration](docs/migrate.md) for selected sessions, rewritten tool IDs, media and nested summaries. No automatic import.
+
 ## Pi extension and proxy 0.2.5
 
 - Add an explicit [offline Pi migration](docs/migrate.md) from legacy schema 12 SQLite plus Pi JSONL to a separate redb directory. Validate the current branch, active summaries, nested blocks and refs before import, then read back each committed session. No automatic migration.
