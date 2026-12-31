@@ -122,8 +122,9 @@ impl RefMap {
         self.by_ref.is_empty()
     }
 
-    pub(crate) fn mark_blocked(&mut self, id: MessageId) {
-        self.by_raw.insert(id, RefEntry::Blocked);
+    /// A protected message owns its id even before it has a number.
+    pub fn mark_blocked(&mut self, id: MessageId) {
+        self.by_raw.entry(id).or_insert(RefEntry::Blocked);
     }
 
     /// Allocate the next free ref. Never reuses a number — the model may cite
@@ -203,6 +204,9 @@ pub struct State {
     /// Derived once per change to block membership, never part of a snapshot.
     #[cfg_attr(feature = "serde", serde(skip))]
     pub(crate) owners: Option<HashMap<String, BlockId>>,
+    /// Recomputed from the current branch, including previously numbered messages.
+    #[cfg_attr(feature = "serde", serde(skip))]
+    pub(crate) hard_protected: HashSet<MessageId>,
     pub refs: RefMap,
     /// First-render token count per ref, written once and read forever so the
     /// rendered `<acp tokens=...>` tags never churn and bust the prefix cache.

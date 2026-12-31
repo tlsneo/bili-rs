@@ -509,7 +509,11 @@ impl Store {
             }
             entry.history.message_pages.push(index as usize);
             // Match live appends: growing by whole pages nearly doubles capacity at 100k.
-            for row in decode_page(&bytes)? {
+            for row in decode_page::<MessageRecord>(&bytes)? {
+                // Reference pages only contain numbered ids. Blocked ids still reject duplicate deltas.
+                if state.refs.get(&row.message.id).is_none() {
+                    state.refs.mark_blocked(row.message.id.clone());
+                }
                 entry.history.rows.push(row);
             }
         }

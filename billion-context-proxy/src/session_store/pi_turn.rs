@@ -397,6 +397,87 @@ mod tests {
     use super::*;
 
     #[tokio::test]
+    async fn latest_tool_pair_survives_restart_then_becomes_foldable() {
+        let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let settings = json!({
+            "preserveRecentMessages": 0, "preserveRecentTokens": 0,
+            "protectedLatestTools": [" Todo_* "], "protectedTools": ["LOCKED"]
+        });
+        let request = |op: &str, cursor, messages| Turn {
+            conversation_id: "s".into(),
+            operation_id: op.into(),
+            context_limit: 48_000,
+            model: "local".into(),
+            cursor,
+            messages,
+        };
+        let store = Store::with_dir(dir.clone())
+            .await
+            .with_compress_settings(&settings);
+        let first = request(
+            "first",
+            None,
+            vec![
+                Message::text("start", Role::User, "begin"),
+                Message::tool_call("a", "todo_list", "1", "{}"),
+                Message::tool_result("b", "", "1", "old snapshot ".repeat(600)),
+                Message::tool_call("c", "locked", "2", "{}"),
+                Message::tool_result("d", "locked", "2", "always visible ".repeat(600)),
+            ],
+        );
+        let reply: Value =
+            serde_json::from_slice(&store.pi_turn(first).await.unwrap().unwrap()).unwrap();
+        assert_eq!(reply["view"].as_array().unwrap().len(), 5);
+        for i in [2, 4] {
+            assert!(
+                reply["view"][i]["tag"].is_null(),
+                "protected result {i} received a ref"
+            );
+        }
+        drop(store);
+        let store = Store::with_dir(dir.clone())
+            .await
+            .with_compress_settings(&settings);
+        let cursor = || serde_json::from_value(reply["cursor"].clone()).unwrap();
+        let duplicate = request(
+            "duplicate",
+            Some(cursor()),
+            vec![Message::text("b", Role::User, "collision")],
+        );
+        assert!(store.pi_turn(duplicate).await.unwrap().is_none());
+        assert!(
+            store
+                .pi_preflight("s", reply["version"].as_u64().unwrap())
+                .await
+                .unwrap()
+                .is_null()
+        );
+        let next = request(
+            "next",
+            Some(cursor()),
+            vec![
+                Message::tool_call("e", "todo_update", "3", "{}"),
+                Message::tool_result("f", "todo_update", "3", "new snapshot ".repeat(600)),
+            ],
+        );
+        let view: Value =
+            serde_json::from_slice(&store.pi_turn(next).await.unwrap().unwrap()).unwrap();
+        assert!(view["view"][2]["tag"].as_str().unwrap().contains("m00003"));
+        for i in [4, 6] {
+            assert!(view["view"][i]["tag"].is_null());
+        }
+        let plan = store
+            .pi_preflight("s", view["version"].as_u64().unwrap())
+            .await
+            .unwrap();
+        let source = plan["text"].as_str().unwrap();
+        assert!(source.contains("old snapshot") && source.contains("[tool call todo_list]"));
+        assert!(!source.contains("new snapshot") && !source.contains("always visible"));
+        drop(store);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
     async fn preflight_revalidates_the_source_and_commits_once_even_across_restart() {
         let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
         let store = Store::with_dir(dir.clone()).await;

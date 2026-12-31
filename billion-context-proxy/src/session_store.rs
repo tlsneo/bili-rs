@@ -592,7 +592,7 @@ pub struct Store {
     dir: Option<Arc<PathBuf>>,
     artifacts: Option<ArtifactStore>,
     prune_policy: PrunePolicy,
-    nudge: billion_context::NudgeConfig,
+    config: Config,
 }
 
 /// Lightweight startup index for a persisted session. The heavy kernel
@@ -736,25 +736,53 @@ impl Store {
             dir: None,
             artifacts: None,
             prune_policy: PrunePolicy::default(),
-            nudge: Config::new(crate::DEFAULT_CONTEXT_LIMIT).nudge,
+            config: Config::new(crate::DEFAULT_CONTEXT_LIMIT),
         }
     }
 
     pub fn with_compress_settings(mut self, compress: &Value) -> Self {
+        let cfg = &mut self.config;
+        if let Some(count) = compress["preserveRecentMessages"]
+            .as_u64()
+            .and_then(|n| usize::try_from(n).ok())
+        {
+            cfg.preserve_recent_messages = count;
+        }
+        if let Some(tokens) = compress["preserveRecentTokens"]
+            .as_u64()
+            .and_then(|n| u32::try_from(n).ok())
+        {
+            cfg.preserve_recent_tokens = tokens;
+        }
+        for (key, patterns) in [
+            ("protectedTools", &mut cfg.protected_tools),
+            ("protectedLatestTools", &mut cfg.protected_latest_tools),
+        ] {
+            let Some(values) = compress[key].as_array() else {
+                continue;
+            };
+            let names = values.iter().map(|v| {
+                let name = v.as_str()?.trim();
+                (!name.is_empty()).then(|| name.to_owned())
+            });
+            if let Some(valid) = names.collect::<Option<Vec<_>>>().filter(|v| !v.is_empty()) {
+                *patterns = valid;
+            }
+        }
         if let Some(step) = compress
             .get("nudgeGrowthTokens")
             .and_then(Value::as_u64)
             .and_then(|tokens| u32::try_from(tokens).ok())
             .filter(|&tokens| tokens > 0)
         {
-            self.nudge.growth_floor = step;
-            self.nudge.growth_cap = step;
+            cfg.nudge.growth_floor = step;
+            cfg.nudge.growth_cap = step;
         }
         if let Some(required) = compress["requireUsageSampleForPressure"].as_bool() {
-            self.nudge.require_usage_sample_for_pressure = required;
+            cfg.nudge.require_usage_sample_for_pressure = required;
         }
         if let Some(rounds) = compress["maxEstimateHoldRounds"].as_f64() {
-            self.nudge.max_estimate_hold_rounds = rounds as u32;
+            cfg.nudge.max_estimate_hold_rounds = rounds as u32;
         }
         self
     }
@@ -820,8 +848,8 @@ impl Store {
     }
 
     fn new_session(&self, context_limit: u32, protocol: &str) -> Session {
-        let mut config = Config::new(context_limit);
-        config.nudge.clone_from(&self.nudge);
+        let mut config = self.config.clone();
+        config.model_context_limit = context_limit;
         Session::new(config)
             .with_policy(ReceiptPolicy)
             .with_estimator(FnEstimator(crate::prune::estimate_tokens))
@@ -1330,11 +1358,18 @@ impl Store {
         // A raw estimate alone must never make a previously-pruned conversation
         // look unpruned again.
         let mut supplied = messages.to_vec();
-        let reapplied = self
-            .artifacts
-            .as_ref()
-            .map(|artifacts| apply_existing_stubs(&mut supplied, artifacts, &self.prune_policy))
-            .unwrap_or(0);
+        let pins = if self.artifacts.is_some()
+            && (!self.config.protected_tools.is_empty()
+                || !self.config.protected_latest_tools.is_empty())
+        {
+            entry.session.hard_protected_ids(messages)
+        } else {
+            HashSet::new()
+        };
+        let reapplied = self.artifacts.as_ref().map_or(0, |artifacts| {
+            let eligible = supplied.iter_mut().filter(|m| !pins.contains(&m.id));
+            apply_existing_stubs(eligible, artifacts, &self.prune_policy)
+        });
         let pi = entry.protocol == "pi";
         // Pi retains hidden exchanges for replay. Budget the projection, not the archive.
         let mut projected = pi.then(|| {
@@ -1394,7 +1429,7 @@ impl Store {
 
         let mut report = PruneReport::default();
         if decision.triggered {
-            let protect_ids = entry
+            let mut protect_ids: HashSet<_> = entry
                 .session
                 .state()
                 .blocks
@@ -1402,6 +1437,7 @@ impl Store {
                 .filter(|b| b.active || b.restored_inline)
                 .flat_map(|b| b.effective.iter().map(|id| id.base().to_owned()))
                 .collect();
+            protect_ids.extend(pins.iter().map(|id| id.base().to_owned()));
             report = prune_tool_results(
                 view,
                 effective_current,
@@ -5737,6 +5773,14 @@ mod tests {
         assert!(text_of(&second, "m1").starts_with("[artifact "));
         let status = store.status_json("resend").await.expect("status");
         assert_eq!(status["compaction"]["artifact_writes"], 1);
+        drop(store);
+
+        // New protection after restart must beat a previous artifact and emergency clipping.
+        let store = Store::with_dir(dir.clone())
+            .await
+            .with_compress_settings(&json!({"protectedLatestTools": ["bash"]}));
+        let pinned = store.prepare("resend", 1_000, &messages, 1, None).await;
+        assert_eq!(text_of(&pinned, "m1"), "raw payload ".repeat(5_000));
         let _ = fs::remove_dir_all(dir);
     }
 

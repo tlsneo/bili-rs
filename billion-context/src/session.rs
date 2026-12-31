@@ -513,7 +513,7 @@ impl Session {
         let ProjectedTurn {
             messages, effects, ..
         } = turn;
-        self.restore_view(&messages);
+        self.index_view(&messages);
         // The protected zone is a property of the view the model is about to see,
         // not of the recommendation pass: `apply_compression` arrives on a later
         // call with ranges of its own choosing, and has to know which messages it
@@ -536,8 +536,18 @@ impl Session {
         }
     }
 
+    /// Hard pins also apply to host-side tool result pruning before the turn runs.
+    pub fn hard_protected_ids(&self, messages: &[Message]) -> HashSet<MessageId> {
+        crate::protected::hard_ids(messages, &self.config, self.policy.as_ref())
+    }
+
     /// Rebuild the fold-time tool pairing and identity indexes without advancing a turn.
     pub fn restore_view(&mut self, messages: &[Message]) {
+        self.state.hard_protected = self.hard_protected_ids(messages);
+        self.index_view(messages);
+    }
+
+    fn index_view(&mut self, messages: &[Message]) {
         if self.reconcile {
             self.last_view = messages
                 .iter()
@@ -565,7 +575,9 @@ impl Session {
         // Cold Pi anchors use original IDs. Match the exact order and IDs of this projection.
         self.restore_view(&messages);
         // The opening user turn is pinned by Prune. Never summarize away the live request.
-        let mut users = messages.iter_mut().filter(|m| m.role == Role::User);
+        let mut users = messages
+            .iter_mut()
+            .filter(|m| crate::recommend::user_anchor(m, &self.state, self.policy.as_ref()));
         if let Some(first) = users.next() {
             first.unrecoverable_payload = true;
         }
@@ -975,10 +987,12 @@ pub(crate) struct FoldView<'a> {
 
 impl<'a> FoldView<'a> {
     fn is_protected(&self, id: &MessageId) -> bool {
-        self.state
-            .refs
-            .ref_of(id)
-            .is_some_and(|r| self.protected.contains(&r))
+        self.state.hard_protected.contains(id)
+            || self
+                .state
+                .refs
+                .ref_of(id)
+                .is_some_and(|r| self.protected.contains(&r))
     }
 
     // Never place an answer before a protected question, or cut a tool exchange in half.
@@ -2835,6 +2849,88 @@ mod tests {
         });
         assert_eq!(turn.messages.len(), 4, "the host does the surgery, not us");
         assert_eq!(s.status().active_blocks, 1, "but the block is still reported");
+    }
+
+    #[test]
+    fn existing_refs_stay_stable_but_cannot_fold_the_latest_tool_pair() {
+        let mut s = session();
+        let messages = [
+            Message::tool_call("c1", "todo_list", "1", "{}"),
+            Message::tool_result("r1", "", "1", "old snapshot".repeat(600)),
+            Message::tool_call("c2", "todo_list", "2", "{}"),
+            Message::tool_result("r2", "", "2", "latest snapshot".repeat(600)),
+        ];
+        let turn = |s: &mut Session| {
+            s.process_turn(TurnInput {
+                messages: &messages,
+                token_count: 20_000,
+                render: RenderStrategy::None,
+                now: 1,
+            })
+        };
+        turn(&mut s);
+        s.config.preserve_recent_messages = 0;
+        s.config.preserve_recent_tokens = 0;
+        s.config.protected_latest_tools = vec!["todo_*".into()];
+        let ranges = turn(&mut s).ranges;
+        assert_eq!(ranges.len(), 1);
+        assert_eq!(ranges[0].end.index(), 2);
+        assert_eq!(s.state.refs.ref_of(&messages[3].id).unwrap().index(), 4);
+        let applied = s.apply_compression(CompressRequest {
+            ranges: vec![RequestedRange {
+                start: Boundary::Message(MsgRef::new(1).unwrap()),
+                end: Boundary::Message(MsgRef::new(4).unwrap()),
+                topic: None,
+                summary: "The original task list was superseded by the latest snapshot.".into(),
+            }],
+            call_id: None,
+            now: 2,
+        });
+        assert_eq!(
+            s.block(applied.blocks[0]).unwrap().effective,
+            [messages[0].id.clone(), messages[1].id.clone()]
+        );
+    }
+
+    #[test]
+    fn virtual_updates_and_summaries_do_not_replace_the_last_user_anchor() {
+        struct Host;
+        impl Policy for Host {
+            fn message_path<'a>(&self, m: &'a Message) -> Option<&'a str> {
+                m.content.body().filter(|s| s.starts_with("durable/"))
+            }
+        }
+        let messages = [
+            Message::text("ask", Role::User, "keep this request"),
+            Message::text("old", Role::User, "durable/tasks"),
+            Message::text("new", Role::User, "durable/tasks"),
+            Message::text(
+                "summary",
+                Role::User,
+                "[Compressed conversation section] old work",
+            ),
+            Message::text("end", Role::Assistant, "latest"),
+        ];
+        for recent in [0, 1] {
+            let mut cfg = Config::new(32_000);
+            cfg.protected_latest_tools = vec!["durable/*".into()];
+            cfg.preserve_recent_messages = recent;
+            cfg.preserve_recent_tokens = 0;
+            let mut s = Session::new(cfg).with_policy(Host);
+            s.process_turn(TurnInput {
+                messages: &messages,
+                token_count: 100,
+                render: RenderStrategy::None,
+                now: 1,
+            });
+            assert!(s.state.refs.is_blocked(&messages[2].id));
+            let protected = |i: usize| {
+                s.state.protected_refs.contains(&s.state.refs.ref_of(&messages[i].id).unwrap())
+            };
+            assert_eq!(protected(0), recent > 0);
+            assert!(!protected(1));
+            assert_eq!(protected(4), recent > 0);
+        }
     }
 
     #[test]

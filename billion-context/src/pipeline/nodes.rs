@@ -76,23 +76,21 @@ impl Node for AssignRefs {
     }
 
     fn run(&self, io: &mut NodeIo<'_>, ctx: &PipelineContext<'_>) {
+        io.state.hard_protected = crate::protected::hard_ids(io.messages, ctx.config, ctx.policy);
         for msg in io.messages.iter() {
             // Ephemeral host injections must not consume a number.
             if msg.id.as_str().starts_with("acp_retrieved_") {
                 continue;
             }
-            let protected = ctx.policy.is_message_protected(msg);
             match io.state.refs.get(&msg.id) {
                 Some(RefEntry::Assigned(_)) => continue,
-                Some(RefEntry::Blocked) if protected => continue,
-                Some(RefEntry::Blocked) => {
-                    // Protection lifted: migrate to a fresh number.
-                    io.state.refs.allocate(&msg.id);
+                old if io.state.hard_protected.contains(&msg.id) => {
+                    if old.is_none() {
+                        io.state.refs.mark_blocked(msg.id.clone());
+                    }
                 }
-                None if protected => {
-                    io.state.refs.mark_blocked(msg.id.clone());
-                }
-                None => {
+                // Superseded snapshots need both a fresh number and its first token count.
+                Some(RefEntry::Blocked) | None => {
                     let Some(r) = io.state.refs.allocate(&msg.id) else {
                         io.effects
                             .warnings
@@ -1146,6 +1144,9 @@ pub(crate) fn replay_truncations(messages: &mut [Message], state: &mut crate::st
         let Some(id) = refs.raw_of(latch.r) else {
             return false;
         };
+        if state.hard_protected.contains(id) {
+            return false;
+        }
         let Some(message) = messages.iter_mut().find(|m| &m.id == id) else {
             return false;
         };
@@ -1189,7 +1190,7 @@ impl Node for EmergencyTruncate {
             protect_recent_messages: cfg.preserve_recent_messages,
             ..crate::truncate::TruncateOptions::default()
         };
-        let protected = |m: &Message| ctx.policy.is_message_protected(m);
+        let protected = |m: &Message| io.state.hard_protected.contains(&m.id);
         let outcome = crate::truncate::truncate_large_payloads(
             io.messages,
             ctx.token_count,

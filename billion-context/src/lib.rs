@@ -72,6 +72,7 @@ pub mod orphans;
 pub mod persist;
 pub mod pipeline;
 pub mod prompts;
+mod protected;
 mod receipts;
 pub mod recommend;
 pub mod session;

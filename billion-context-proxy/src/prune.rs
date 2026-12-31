@@ -304,13 +304,13 @@ pub fn should_trigger(
 /// request assembly, not a new prune: it writes nothing and allocates no refs,
 /// but it is what makes a previous Artifact/Stub decision survive a host that
 /// resends the raw transcript every turn.
-pub fn apply_existing_stubs(
-    messages: &mut [Message],
+pub fn apply_existing_stubs<'a>(
+    messages: impl IntoIterator<Item = &'a mut Message>,
     store: &ArtifactStore,
     policy: &PrunePolicy,
 ) -> u64 {
     let mut reapplied = 0u64;
-    for message in messages.iter_mut() {
+    for message in messages {
         let Content::ToolResult { name, content, .. } = &message.content else {
             continue;
         };

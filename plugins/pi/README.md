@@ -58,6 +58,26 @@ pi install ./plugins/pi
 
 默认 Socket 为 `~/.local/state/bili-rs/pi.sock`，数据在 `~/.local/share/bili-rs/sessions/pi/`，配置在 `~/.config/bili-rs/config.json`。支持 XDG 目录；`BILI_SESSIONS_DIR` 指定会话父目录，`BILI_CONFIG_FILE` 指定配置文件。修改配置后需重启 Rust 服务。不会自动导入原版数据库。需要保留旧摘要时，请使用源码仓库的[离线迁移脚本](https://github.com/tlsneo/bili-rs/blob/main/docs/migrate.md)。
 
+## 近期消息与工具保护
+
+以下是 `config.json` 示例。两种工具列表默认都为空，不需要保护特定工具时可省略。
+
+```json
+{
+  "compress": {
+    "preserveRecentMessages": 3,
+    "preserveRecentTokens": 5000,
+    "protectedTools": ["project_rules"],
+    "protectedLatestTools": ["todo_list", "skill/*"]
+  }
+}
+```
+
+- 普通折叠默认保留最近 3 条消息和最近 5,000 Token，两者取并集，同时保留最后的用户请求。某项设为 `0` 可关闭该项；消息条数设为 `0` 也会关闭普通折叠的最后用户保护。工具调用和结果成对保留。
+- `protectedTools` 保留所有匹配的工具交互；`protectedLatestTools` 按调用顺序只保留每条规则匹配的最新一次，不受结果返回顺序影响。旧结果仍受近期保护。
+- 工具名不区分大小写，末尾 `*` 匹配前缀。带 `/` 的规则按路径分别保留，例如 `skill/*` 保留每个技能的最新加载，Pi 读取 `目录名/SKILL.md` 也算。单写 `skill` 则只保留所有技能中最新的一次。
+- 发送前预检可以放宽近期限制，但不会解除指定工具的保护。保护过多大型结果会减少可压缩空间。修改配置后重启 Rust 服务生效，不会自动展开已折叠的历史。
+
 ## 本地验证
 
 在源码仓库构建后运行 `node --test plugins/pi/smoke.test.mjs`。发布流程使用 Node.js 24 和 Pi 1.10.0，在临时目录安装插件、启动真实 Pi CLI 和 Rust 服务，用本机模拟模型验证折叠、恢复、预检和超限重试，不使用个人密钥。

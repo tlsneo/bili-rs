@@ -127,6 +127,9 @@ pub struct Config {
     pub preserve_recent_messages: usize,
     pub preserve_recent_tokens: u32,
     pub protected_tools: Vec<String>,
+    /// Last call per pattern, or per identity for path patterns such as `skill/*`.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub protected_latest_tools: Vec<String>,
 }
 
 impl Config {
@@ -184,6 +187,7 @@ impl Config {
             preserve_recent_messages: 3,
             preserve_recent_tokens: 5_000,
             protected_tools: Vec::new(),
+            protected_latest_tools: Vec::new(),
         }
     }
 
