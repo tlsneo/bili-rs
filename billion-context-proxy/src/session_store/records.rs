@@ -617,19 +617,28 @@ impl Entry {
                 && let Some(bytes) = pi_view(db, key)?
             {
                 #[derive(Deserialize)]
-                struct PatchId {
+                struct Patch {
                     id: String,
+                    text: Option<String>,
                 }
                 #[derive(Deserialize)]
                 struct Reply {
-                    view: Vec<PatchId>,
+                    view: Vec<Patch>,
                 }
                 let reply: Reply = serde_json::from_slice(&bytes).map_err(err)?;
-                let visible: HashSet<_> = reply.view.into_iter().map(|p| p.id).collect();
+                let visible: HashMap<_, _> =
+                    reply.view.into_iter().map(|p| (p.id, p.text)).collect();
                 let view: Vec<_> = messages
                     .iter()
-                    .filter(|m| m.summary_of_block.is_some() || visible.contains(m.id.as_str()))
-                    .cloned()
+                    .filter_map(|m| {
+                        if m.summary_of_block.is_some() {
+                            return Some(m.clone());
+                        }
+                        Some(match visible.get(m.id.as_str())? {
+                            Some(body) => m.clone().with_body(body),
+                            None => m.clone(),
+                        })
+                    })
                     .collect();
                 self.session.restore_view(&view);
             } else {

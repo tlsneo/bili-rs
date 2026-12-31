@@ -122,7 +122,7 @@ impl fmt::Display for MessageId {
 }
 
 /// A boundary a model may cite: a message or a whole block.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum Boundary {
     Message(MsgRef),
     Block(BlockId),

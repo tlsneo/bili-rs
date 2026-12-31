@@ -59,7 +59,7 @@ export function encode(m: Message, index: number) {
         case "text": return record({ Text: block.text }, part);
         case "toolCall": return record({ ToolCall: {
           name: block.name, call_id: block.id, arguments: JSON.stringify(block.arguments),
-        } }, part);
+        } }, part, block.name === "compress" && !!block.thoughtSignature);
       }
     });
   }
@@ -95,7 +95,11 @@ function apply(messages: Messages, reply: View): Messages {
       }
       const last = result.at(-1);
       if (last?.role === "assistant") {
-        last.content.push(block.type === "text" ? { ...block, text: tag + (text ?? block.text) } : block);
+        if (block.type === "toolCall" && block.name === "compress" && !block.thoughtSignature && text !== undefined) {
+          last.content.push({ ...block, arguments: JSON.parse(text) });
+        } else {
+          last.content.push(block.type === "text" ? { ...block, text: tag + (text ?? block.text) } : block);
+        }
       }
     } else if (m.role === "branchSummary" || m.role === "compactionSummary") {
       result.push({ ...m, summary: tag + (text ?? m.summary) });

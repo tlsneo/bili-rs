@@ -43,14 +43,21 @@ async function runPi(t, scenario, maxTokens = 2048) {
       res.writeHead(400, { "content-type": "application/json" });
       return res.end(JSON.stringify({ error: { message: "This model's maximum context length is 32000 tokens. However, you requested 42000 tokens." } }));
     }
-    const call = scenario !== "manual" ? null : n === 3 || n === 4 ? ["compress", {
+    const receipts = scenario === "receipts";
+    const call = receipts ? ({
+      4: ["compress", { content: `m00002–m00004 rejected\n${"x".repeat(20_001)}` }],
+      5: ["compress", { content: `m00002–m00002 config\n${summary.repeat(6)}` }],
+      6: ["compress", { content: `m00004–m00004 report\n${summary}` }],
+      7: ["decompress", { blockId: "b1" }],
+    })[n] : scenario !== "manual" ? null : n === 3 || n === 4 ? ["compress", {
       content: `m00002–m00002 config\n${summary}\nm00004–m00004 recent\n${n === 3 ? "x".repeat(20_001) : "Review complete."}`,
     }] : n === 5 ? ["decompress", { blockId: "b1" }] : null;
     // Cross Pi's automatic compaction threshold before the next process resumes.
     const delta = call ? {
       tool_calls: [{ index: 0, type: "function", id: `t${n}`,
         function: { name: call[0], arguments: JSON.stringify(call[1]) } }],
-    } : { content: n === 1 ? "RAW_MARKER " + "source text. ".repeat(pinned ? 1 : scenario === "manual" ? 9_500 : 11_500)
+    } : { content: receipts && n <= 3 ? (n === 1 ? "RAW_MARKER " : "finished ") + "receipt test. ".repeat(1_600)
+      : n === 1 ? "RAW_MARKER " + "source text. ".repeat(pinned ? 1 : scenario === "manual" ? 9_500 : 11_500)
       : scenario === "manual" && n === 2 ? "finished RECENT_MARKER " + "review. ".repeat(2_600)
       : summarize ? (scenario === "invalid" ? "done" : summary) : "finished" };
     res.writeHead(200, { "content-type": "text/event-stream" });
@@ -68,7 +75,8 @@ async function runPi(t, scenario, maxTokens = 2048) {
     apiKey: "local", models: [{ id: "mock", contextWindow: 48_000, maxTokens }],
   } } }));
   const session = `${cwd}/chat.jsonl`;
-  const prompts = scenario === "manual" ? ["begin", "review", "continue"]
+  const prompts = scenario === "receipts" ? ["begin", "review", "report", "continue"]
+    : scenario === "manual" ? ["begin", "review", "continue"]
     : ["begin", pinned ? "continue " + "大".repeat(37_000) : "continue"];
   for (const prompt of prompts) {
     const run = promisify(execFile)("pi", ["--no-approve", "--no-builtin-tools", "--no-context-files",
@@ -87,7 +95,10 @@ async function runPi(t, scenario, maxTokens = 2048) {
   const history = readFileSync(session, "utf8");
   assert.doesNotMatch(history, /<acp tokens=|"type":"compaction"/);
   assert.match(history, /RAW_MARKER/);
-  if (scenario !== "manual" && !pinned) assert.match(history, /"kind":"bili-rs-preflight"/);
+  if (scenario === "receipts") {
+    assert.ok(history.includes(summary.repeat(6)) && history.includes("x".repeat(20_001)));
+    assert.doesNotMatch(history, /stale compress/);
+  } else if (scenario !== "manual" && !pinned) assert.match(history, /"kind":"bili-rs-preflight"/);
   return views;
 }
 
@@ -102,6 +113,23 @@ test("Pi folds and unfolds the model view without editing its session", async t 
   assert.match(folded, /RECENT_MARKER/);
   assert.doesNotMatch(folded, /RAW_MARKER/);
   assert.match(JSON.stringify(views[5].messages), /RAW_MARKER/);
+});
+
+test("Pi sweeps a failure only on a fold and keeps the newest success intact", async t => {
+  const views = await runPi(t, "receipts");
+  assert.equal(views.length, 8);
+  const calls = i => views[i].messages.flatMap(m => m.tool_calls ?? []);
+  assert.deepEqual(calls(4).map(c => c.id), ["t4"]);
+  assert.deepEqual(calls(5).map(c => c.id), ["t5"]);
+  assert.match(calls(5)[0].function.arguments, /Oceanmark/);
+  const [old, latest] = calls(6);
+  assert.match(JSON.parse(old.function.arguments).content, /b1.*decompress/);
+  assert.match(latest.function.arguments, /Oceanmark/);
+  const results = views[6].messages.filter(m => m.role === "tool");
+  assert.deepEqual(results.map(m => m.tool_call_id), [old.id, latest.id]);
+  assert.match(results[0].content, /\[Compressed .*b1/);
+  assert.match(results[1].content, /Folded 1 range/);
+  assert.match(JSON.stringify(views[7].messages), /RAW_MARKER/);
 });
 
 test("an estimate alone cannot block a protected prompt with no safe fold", async t => {

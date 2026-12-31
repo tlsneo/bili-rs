@@ -68,7 +68,12 @@ fn projection(entry: &Entry, prepared: &Prepared, parent: &str) -> Vec<u8> {
     let originals: HashMap<_, _> = entry
         .last_messages
         .iter()
-        .map(|m| (&m.id, m.content.body()))
+        .map(|m| {
+            (
+                &m.id,
+                m.content.body().or_else(|| m.content.tool_arguments()),
+            )
+        })
         .collect();
     // Charge the final view, not the untruncated archive. Pi adds its own
     // system message, tool declarations and image costs outside this view.
@@ -89,6 +94,7 @@ fn projection(entry: &Entry, prepared: &Prepared, parent: &str) -> Vec<u8> {
                 }
                 Some(raw)
             }
+            Content::ToolCall { arguments, .. } => Some(arguments.as_ref()),
             Content::ToolResult { content, .. } => {
                 if let Some(r) = entry.session.state().refs.ref_of(&m.id) {
                     let tag = format!("<acp type=\"tool-result\">{r}</acp>\n");
@@ -1056,6 +1062,105 @@ mod tests {
         let (text, outcome, count) = store.tool("s", 200_000, "compress", &request).await;
         assert_eq!((outcome, count), (Some("success"), Some(0)), "{text}");
         assert!(text.contains("do not resend"));
+        drop(store);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn old_receipts_point_to_live_blocks_without_rewriting_pi_history() {
+        let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let store = Store::with_dir(dir.clone()).await;
+        let mut turn = breaker_turn("s");
+        turn.messages.extend([
+            Message::tool_call("failed", "compress", "failed", "{}"),
+            Message::tool_result(
+                "error",
+                "compress",
+                "failed",
+                "[Compression FAILED: invalid]",
+            ),
+        ]);
+        let mut history = turn.messages.clone();
+        store.pi_turn(turn).await.unwrap().unwrap();
+        for (i, id) in [(1, "first"), (2, "second")] {
+            let args = json!({"content": format!("m{i:05}–m{i:05} topic\n{}", id.repeat(300))});
+            let (receipt, outcome, _) = store
+                .dispatch("s", 200_000, "compress", &args, Some(id), None)
+                .await;
+            assert_eq!(outcome, Some("applied"), "{receipt}");
+            history.push(Message::tool_call(
+                format!("c{i}"),
+                "compress",
+                id,
+                args.to_string(),
+            ));
+            history.push(Message::tool_result(
+                format!("r{i}"),
+                "compress",
+                id,
+                receipt,
+            ));
+            turn = breaker_turn("s");
+            turn.messages = history.clone();
+            turn.operation_id = format!("after-{i}");
+            let bytes = store.pi_turn(turn).await.unwrap().unwrap();
+            let reply: Value = serde_json::from_slice(&bytes).unwrap();
+            let view = reply["view"].as_array().unwrap();
+            assert!(view.last().unwrap()["text"].is_null());
+            assert!(view[view.len() - 2]["text"].is_null());
+        }
+        drop(store);
+        let store = Store::with_dir(dir.clone()).await;
+        // A tool may run immediately after restart, before the next projection.
+        let guard = store.lock_session("s").await.unwrap();
+        let entry = guard.as_ref().unwrap();
+        let old = entry
+            .last_messages
+            .iter()
+            .find(|m| m.id.as_str() == "c1")
+            .unwrap();
+        assert_eq!(Some(old), history.iter().find(|m| m.id == old.id));
+        let cold_bytes = entry.session.visible_bytes(old);
+        let original_args = old.content.tool_arguments().unwrap().to_owned();
+        drop(guard);
+        let mut delta = breaker_turn("s");
+        delta.operation_id = "cold".into();
+        delta.cursor = Some(Cursor {
+            turn: 3,
+            parent: "r2".into(),
+            preflight: None,
+        });
+        delta.messages.clear();
+        let bytes = store.pi_turn(delta).await.unwrap().unwrap();
+        let reply: Value = serde_json::from_slice(&bytes).unwrap();
+        let view = reply["view"].as_array().unwrap();
+        assert!(
+            !view
+                .iter()
+                .any(|p| p["id"] == "failed" || p["id"] == "error")
+        );
+        let patch = |id| &view.iter().find(|p| p["id"] == id).unwrap()["text"];
+        let args = patch("c1").as_str().expect("short call patch");
+        assert_eq!(cold_bytes, args.len());
+        assert!(args.len() < 250 && args.contains("b1") && args.contains("decompress"));
+        assert!(patch("r1").as_str().unwrap().starts_with("[Compressed "));
+        assert!(patch("c2").is_null() && patch("r2").is_null());
+        // A replay under another call id makes the original claim ambiguous.
+        let mut replay = breaker_turn("s");
+        replay.operation_id = "duplicate".into();
+        replay.messages = history;
+        replay.messages.extend([
+            Message::tool_call("copy", "compress", "copy", original_args),
+            Message::tool_result("copied", "compress", "copy", "[Compressed one range]"),
+        ]);
+        let bytes = store.pi_turn(replay).await.unwrap().unwrap();
+        let reply: Value = serde_json::from_slice(&bytes).unwrap();
+        let view = reply["view"].as_array().unwrap();
+        assert!(view.iter().any(|p| p["id"] == "c1" && p["text"].is_null()));
+        let (text, _, _) = store
+            .tool("s", 200_000, "decompress", &json!({"blockId":"b1"}))
+            .await;
+        assert!(text.contains("b1"), "{text}");
         drop(store);
         fs::remove_dir_all(dir).unwrap();
     }

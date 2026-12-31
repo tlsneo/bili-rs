@@ -823,6 +823,7 @@ impl Store {
         let mut config = Config::new(context_limit);
         config.nudge.clone_from(&self.nudge);
         Session::new(config)
+            .with_policy(ReceiptPolicy)
             .with_estimator(FnEstimator(crate::prune::estimate_tokens))
             .with_view_mode(billion_context::ViewMode::Send)
             // Pi owns stable ids even across full resyncs. Only wire clients need content matching.
@@ -3911,6 +3912,30 @@ pub fn apply_external_summaries(args: &Value, summaries: &[String]) -> Value {
     json!({ "ranges": rewritten })
 }
 
+struct ReceiptPolicy;
+
+impl billion_context::Policy for ReceiptPolicy {
+    fn compress_spans(&self, arguments: &str) -> (Vec<(Boundary, Boundary)>, bool) {
+        let Ok(args) = serde_json::from_str::<Value>(arguments) else {
+            return Default::default();
+        };
+        let Ok((ranges, _)) = parse_compress_args(&args) else {
+            return Default::default();
+        };
+        let line = args.get("ranges").is_none()
+            && args["content"]
+                .as_str()
+                .is_some_and(|s| s.trim_start().starts_with('m'))
+            && ranges.iter().all(|r| {
+                matches!(
+                    (r.start, r.end),
+                    (Boundary::Message(_), Boundary::Message(_))
+                )
+            });
+        (ranges.into_iter().map(|r| (r.start, r.end)).collect(), line)
+    }
+}
+
 // #1001: only message refs have a common numeric order. Block and mixed
 // ranges must reach the kernel in their submitted order.
 fn parse_compress_args(args: &Value) -> Result<(Vec<RequestedRange>, bool), tool::ToolError> {
@@ -3968,7 +3993,7 @@ fn message_range_chars(entry: &Entry, ranges: &[RequestedRange]) -> Option<usize
         };
         for message in span {
             if message.summary_of_block.is_none() && refs.ref_of(&message.id).is_some() {
-                total += content_chars(&message.content);
+                total += entry.session.visible_bytes(message);
             }
         }
     }
@@ -3986,14 +4011,6 @@ fn first_summary_defect(ranges: &[RequestedRange]) -> Option<(String, &'static s
     ranges.iter().find_map(|range| {
         summary_carry::summary_defect(&range.summary).map(|defect| (range_label(range), defect))
     })
-}
-
-fn content_chars(content: &Content) -> usize {
-    match content {
-        Content::Text(text) | Content::Reasoning(text) => text.len(),
-        Content::ToolCall { arguments, .. } => arguments.len(),
-        Content::ToolResult { content, .. } => content.len(),
-    }
 }
 
 /// A single-user process still has several conversations in one Store. Direct
@@ -4371,6 +4388,42 @@ fn separator_len(rest: &str) -> Option<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn signed_and_mixed_receipts_survive_a_sweep_on_the_wire() {
+        let openai = json!({"messages": [
+            {"role":"assistant", "content":null, "tool_calls":[{
+                "id":"a", "type":"function", "function":{"name":"compress", "arguments":"{}"},
+                "extra_content":{"google":{"thought_signature":"signed"}}
+            }]},
+            {"role":"tool", "tool_call_id":"a", "content":"[Compression FAILED: bad range]"}
+        ]});
+        let anthropic = json!({"messages":[
+            {"role":"assistant", "content":[{"type":"tool_use", "name":"compress", "id":"b", "input":{}}]},
+            {"role":"user", "content":[{"type":"tool_result", "tool_use_id":"b", "content":[
+                {"type":"text", "text":"[Compression refused: bad range]"},
+                {"type":"image", "source":{"type":"base64", "media_type":"image/png", "data":"eA=="}}
+            ]}]}
+        ]});
+        let project = |messages: &[Message]| {
+            let mut session = Session::new(Config::new(200_000)).with_policy(ReceiptPolicy);
+            session.state_mut().pending_orphan_sweep_min_ref = Some(1);
+            session
+                .process_turn(TurnInput {
+                    messages,
+                    render: RenderStrategy::None,
+                    now: 1,
+                    token_count: 100,
+                })
+                .messages
+        };
+        let wire = crate::openai::to_core(&openai);
+        let sent = crate::openai::from_core(&project(&wire.messages), &wire.sidecar);
+        assert_eq!(json!(sent), openai["messages"]);
+        let wire = crate::anthropic::to_core(&anthropic).unwrap();
+        let sent = crate::anthropic::from_core(&project(&wire.messages), &wire.sidecar);
+        assert_eq!(json!(sent), anthropic["messages"]);
+    }
 
     #[tokio::test]
     async fn compress_line_form_string_decodes_into_ranges() {

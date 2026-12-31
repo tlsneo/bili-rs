@@ -217,23 +217,29 @@ pub(crate) fn protected_refs(
     messages: &[Message],
     state: &State,
     cfg: &Config,
+    policy: &dyn crate::Policy,
 ) -> HashSet<MsgRef> {
+    let foldable = crate::receipts::foldable(messages, policy);
     let preserve_n = cfg.preserve_recent_messages;
     let preserve_tokens = cfg.preserve_recent_tokens;
 
     let mut result: HashSet<MsgRef> = HashSet::new();
-    let mut recent = 0;
-    let mut tokens = 0u32;
+    let mut work = (0, 0u32);
+    let mut all = (0, 0u32);
     let mut has_calls = false;
 
-    // Both budgets start at the tail. Beyond them only kernel tools can add protection.
-    for msg in messages.iter().rev() {
+    // Failed drafts age in the ordinary tail, but even a huge draft must not
+    // displace the work the model was protecting before it tried to compress.
+    for (i, msg) in messages.iter().enumerate().rev() {
         has_calls |= is_tool_call(msg);
+        let receipt = foldable.contains(&i);
+        let (recent, tokens) = if receipt { all } else { work };
         let in_tail = recent < preserve_n || tokens < preserve_tokens;
-        let always = msg
-            .content
-            .tool_name()
-            .is_some_and(|name| crate::config::ALWAYS_PROTECTED_TOOLS.contains(&name));
+        let always = !receipt
+            && msg.content.tool_name().is_some_and(|name| {
+                crate::config::ALWAYS_PROTECTED_TOOLS.contains(&name)
+                    || policy.is_compress_tool(name)
+            });
         if !in_tail && !always {
             continue;
         }
@@ -246,8 +252,13 @@ pub(crate) fn protected_refs(
         result.insert(r);
         // Always-protected exchanges consume neither tail budget.
         if !always {
-            recent += 1;
-            tokens = tokens.saturating_add(state.token_snapshot.get(&r).copied().unwrap_or(0));
+            let size = state.token_snapshot.get(&r).copied().unwrap_or(0);
+            all.0 += 1;
+            all.1 = all.1.saturating_add(size);
+            if !receipt {
+                work.0 += 1;
+                work.1 = work.1.saturating_add(size);
+            }
         }
     }
 

@@ -15,7 +15,6 @@
 //! identical to upstream.
 
 use std::collections::{HashSet, HashMap};
-use std::sync::Arc;
 
 use super::{Effects, Node, NodeIo, PipelineContext, Range, RenderStrategy};
 use crate::config::Config;
@@ -402,74 +401,7 @@ impl Node for HideCompressCalls {
     }
 
     fn run(&self, io: &mut NodeIo<'_>, ctx: &PipelineContext<'_>) {
-        // Which call produced which block, and whether that block still stands.
-        let mut any_block_call: HashSet<&str> = HashSet::new();
-        let mut active_call: HashSet<&str> = HashSet::new();
-        let mut legacy_active_without_id = false;
-        for block in &io.state.blocks {
-            match block.compress_call_id.as_deref() {
-                Some(id) => {
-                    any_block_call.insert(id);
-                    if block.active {
-                        active_call.insert(id);
-                    }
-                }
-                // A block from a host that never told us its call id. Without the
-                // id nothing can be matched, so every compress call has to be
-                // treated as live — under-hiding is safe, over-hiding loses the
-                // receipt the model needs.
-                None if block.active => legacy_active_without_id = true,
-                None => {}
-            }
-        }
-
-        let sweep_from = io.state.pending_orphan_sweep_min_ref;
-        let mut hide: HashSet<Arc<str>> = HashSet::new();
-        let mut newly_swept: Vec<String> = Vec::new();
-
-        for msg in io.messages.iter() {
-            let Content::ToolCall { name, call_id, .. } = &msg.content else {
-                continue;
-            };
-            if !ctx.policy.is_compress_tool(name) {
-                continue;
-            }
-            if active_call.contains(call_id.as_ref()) || legacy_active_without_id {
-                continue;
-            }
-            if any_block_call.contains(call_id.as_ref()) {
-                // Its block was absorbed or expanded: the exchange has been
-                // superseded and says nothing the block table does not.
-                hide.insert(call_id.clone());
-                continue;
-            }
-            if io.state.swept_orphan_call_ids.contains(call_id.as_ref()) {
-                hide.insert(call_id.clone());
-                continue;
-            }
-            if let (Some(from), Some(r)) = (sweep_from, io.state.refs.ref_of(&msg.id)) {
-                if r.index() >= from {
-                    hide.insert(call_id.clone());
-                    newly_swept.push(call_id.to_string());
-                }
-            }
-        }
-
-        // The sweep point belongs to the fold that set it. Consuming it here keeps a
-        // later quiet turn from sweeping residue it did not pay to move.
-        io.state.pending_orphan_sweep_min_ref = None;
-        for call_id in newly_swept {
-            io.state.swept_orphan_call_ids.insert(call_id);
-        }
-
-        if hide.is_empty() {
-            return;
-        }
-        io.messages.retain(|m| match &m.content {
-            Content::ToolCall { call_id, .. } => !hide.contains(call_id),
-            Content::ToolResult { call_id, .. } => !hide.contains(call_id),
-            _ => true,
-        });
+        crate::receipts::project(io.messages, io.state, ctx.policy);
     }
 }
 
@@ -559,7 +491,7 @@ impl Node for Recommend {
 
     fn run(&self, io: &mut NodeIo<'_>, ctx: &PipelineContext<'_>) {
         let cfg = ctx.config;
-        let protected = crate::recommend::protected_refs(io.messages, io.state, cfg);
+        let protected = crate::recommend::protected_refs(io.messages, io.state, cfg, ctx.policy);
 
         // 1. Classify. Anything the fold cannot take is a hole: it closes the
         //    running group, so no range ever spans content the fold refuses.
@@ -621,12 +553,15 @@ impl Node for Recommend {
                 // The snapshot keeps a rendered session's numbers stable across
                 // turns; without rendering there is nothing to keep stable, so
                 // fall back to measuring the message itself.
-                tokens: io
-                    .state
-                    .token_snapshot
-                    .get(&msg_ref)
-                    .copied()
-                    .unwrap_or_else(|| ctx.estimator.count(sized)),
+                tokens: if let Some(body) = crate::receipts::pointer_body(msg) {
+                    ctx.estimator.count(body)
+                } else {
+                    io.state
+                        .token_snapshot
+                        .get(&msg_ref)
+                        .copied()
+                        .unwrap_or_else(|| ctx.estimator.count(sized))
+                },
                 chars: sized.chars().count(),
                 is_user: msg.role == Role::User,
                 is_tool: matches!(
@@ -647,7 +582,7 @@ impl Node for Recommend {
             io.effects.ranges.clear();
             return;
         }
-        let input = crate::session::FoldInput::new(io.messages);
+        let input = crate::session::FoldInput::new(io.messages, ctx.estimator);
         let view = crate::session::FoldView::new(io.state, &input, &protected);
         let mut selected = vec![false; io.messages.len()];
         for info in &compressible {

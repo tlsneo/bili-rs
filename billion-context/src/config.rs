@@ -240,16 +240,7 @@ impl ConfigError {
     }
 }
 
-/// The host hooks. Deliberately narrow: four pure predicates. A `dyn` trait
-/// object keeps `Engine` non-generic — these run once per message per turn, so
-/// the dispatch cost is noise next to the tokenizer call.
-/// Tool exchanges that are never foldable, whatever the configuration says.
-///
-/// `compress` is the fold request itself: folding the record of a fold removes the
-/// receipt the model needs to know what it already did, and the block it produced
-/// is the substitute for the content, not for the request. `acp_rule` is host
-/// policy — it states a constraint the session is being run under, so it is not
-/// history to be summarised but a rule still in force.
+/// Protected by default. Completed compress exchanges can age out; rules cannot.
 pub const ALWAYS_PROTECTED_TOOLS: [&str; 2] = ["compress", "acp_rule"];
 
 pub trait Policy: Send + Sync + 'static {
@@ -269,6 +260,12 @@ pub trait Policy: Send + Sync + 'static {
         // workspace's own tool surface — the fold request stayed in the
         // transcript as visible chatter.
         name == "compress" || name == "acp_compress"
+    }
+
+    /// Reuse the host's argument grammar for receipt matching. The flag identifies
+    /// plain line-form message ranges, the only form eligible for recall pointers.
+    fn compress_spans(&self, _arguments: &str) -> (Vec<(crate::Boundary, crate::Boundary)>, bool) {
+        (Vec::new(), false)
     }
 
     /// Virtual path for messages that are not tool exchanges, so one set of

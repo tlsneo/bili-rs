@@ -518,7 +518,12 @@ impl Session {
         // not of the recommendation pass: `apply_compression` arrives on a later
         // call with ranges of its own choosing, and has to know which messages it
         // may not touch even when the model named them.
-        let protected = crate::recommend::protected_refs(&messages, &self.state, &self.config);
+        let protected = crate::recommend::protected_refs(
+            &messages,
+            &self.state,
+            &self.config,
+            self.policy.as_ref(),
+        );
         self.state.protected_refs = protected;
 
         Turn {
@@ -541,7 +546,15 @@ impl Session {
         } else {
             self.last_view.clear();
         }
-        self.fold_input = FoldInput::new(messages);
+        self.fold_input = FoldInput::new(messages, self.estimator.as_ref());
+    }
+
+    /// Apply host size gates to the same receipt the model saw, not its archived draft.
+    pub fn visible_bytes(&self, message: &Message) -> usize {
+        self.fold_input
+            .pointers
+            .get(&message.id)
+            .map_or_else(|| message.content.payload().len(), |&(bytes, _)| bytes)
     }
 
     /// Select an emergency fold from the last projected view, never the raw archive.
@@ -587,7 +600,12 @@ impl Session {
             if !relax {
                 effects.ranges.sort_by_key(|r| std::cmp::Reverse(r.tokens));
             }
-            let protected = crate::recommend::protected_refs(&messages, &self.state, &config);
+            let protected = crate::recommend::protected_refs(
+                &messages,
+                &self.state,
+                &config,
+                self.policy.as_ref(),
+            );
             let view = FoldView::new(&self.state, &self.fold_input, &protected);
             for r in effects.ranges {
                 let range = RequestedRange {
@@ -889,16 +907,12 @@ impl Session {
             // A fold just invalidated the cache from the lowest ref it touched, so
             // stranded compress exchanges at or after that point can be swept for
             // free — this is the only moment removal does not cost a prefix.
-            let sweep_from = created
+            self.state.pending_orphan_sweep_min_ref = created
                 .iter()
-                .filter_map(|block| match block.span {
-                    Some((Boundary::Message(r), _)) => Some(r.index()),
-                    _ => None,
-                })
+                .flat_map(|block| &block.effective)
+                .filter_map(|id| self.state.refs.ref_of(id).map(MsgRef::index))
+                .chain(self.state.pending_orphan_sweep_min_ref)
                 .min();
-            if let Some(from) = sweep_from {
-                self.state.pending_orphan_sweep_min_ref = Some(from);
-            }
             self.state.stats.compression_count += created.len() as u64;
             self.state.stats.tokens_compressed += batch.applied.tokens_compressed as u64;
             // A fold that landed resets the nudge cadence: the next reminder
@@ -918,14 +932,19 @@ impl Session {
 pub(crate) struct FoldInput {
     shapes: Vec<(MessageId, Shape)>,
     unrecoverable: HashSet<MessageId>,
+    pointers: HashMap<MessageId, (usize, u32)>,
 }
 
 impl FoldInput {
-    pub(crate) fn new(messages: &[Message]) -> Self {
+    pub(crate) fn new(messages: &[Message], estimator: &dyn TokenEstimator) -> Self {
         let mut unrecoverable = HashSet::new();
+        let mut pointers = HashMap::new();
         let shapes = messages
             .iter()
             .map(|m| {
+                if let Some(body) = crate::receipts::pointer_body(m) {
+                    pointers.insert(m.id.clone(), (body.len(), estimator.count(body)));
+                }
                 if m.has_unrecoverable_payload() {
                     unrecoverable.insert(m.id.clone());
                 }
@@ -935,6 +954,7 @@ impl FoldInput {
         Self {
             shapes,
             unrecoverable,
+            pointers,
         }
     }
 }
@@ -1354,8 +1374,13 @@ impl Session {
 
         let mut tokens = direct
             .iter()
-            .filter_map(|id| self.state.refs.ref_of(id))
-            .filter_map(|r| self.state.token_snapshot.get(&r).copied())
+            .filter_map(|id| {
+                if let Some(&(_, tokens)) = self.fold_input.pointers.get(id) {
+                    return Some(tokens);
+                }
+                let r = self.state.refs.ref_of(id)?;
+                self.state.token_snapshot.get(&r).copied()
+            })
             .fold(0u32, u32::saturating_add);
         let mut effective = direct.clone();
         let mut direct_blocks = Vec::with_capacity(absorb.len());
@@ -2693,6 +2718,72 @@ mod tests {
     }
 
     #[test]
+    fn compress_receipts_age_as_pairs_and_only_real_folds_sweep_the_suffix() {
+        let mut s = session();
+        let mut messages = Vec::new();
+        for (id, name, result) in [
+            ("before", "compress", "[Compression FAILED: bad ref]"),
+            ("aged", "compress", "[Compressed one range]"),
+            ("alias", "acp_compress", "[compress refused: bad args]"),
+            ("noop", "compress", "No range was folded."),
+            ("recent", "compress", "Folded 1 range(s): b1."),
+            ("partial", "compress", "[Compressed some ranges]"),
+            ("refused", "compress", "[Compression refused: bad span]"),
+        ] {
+            messages.push(Message::tool_call(
+                format!("c-{id}"),
+                name,
+                id,
+                "x".repeat(6000),
+            ));
+            messages.push(Message::tool_result(format!("r-{id}"), name, id, result));
+        }
+        messages.extend(conversation(6, 2_000));
+        let turn = |s: &mut Session, messages: &[Message]| {
+            s.process_turn(TurnInput {
+                messages,
+                token_count: 500,
+                render: RenderStrategy::None,
+                now: 1,
+            })
+        };
+        let first = turn(&mut s, &messages);
+        assert_eq!(first.messages, messages);
+        for msg in &messages {
+            if let Some(id) = msg.content.tool_call_id() {
+                let r = s.state.refs.ref_of(&msg.id).unwrap();
+                let keep = matches!(id, "recent" | "partial");
+                assert_eq!(s.state.protected_refs.contains(&r), keep, "{id}");
+            }
+        }
+        assert!(first.ranges.iter().any(|r| r.start.index() == 1));
+        let m = |i| Boundary::Message(MsgRef::new(i).unwrap());
+        let folded = s.apply_compression(CompressRequest {
+            ranges: vec![RequestedRange {
+                start: m(3),
+                end: m(6),
+                topic: None,
+                summary: "a".repeat(100),
+            }],
+            now: 2,
+            call_id: Some("recent".into()),
+        });
+        assert_eq!(s.block(folded.blocks[0]).unwrap().direct.len(), 4);
+        messages.push(Message::tool_call("pending", "compress", "pending", "{}"));
+        let next = turn(&mut s, &messages);
+        let visible: Vec<_> = next
+            .messages
+            .iter()
+            .filter_map(|m| m.content.tool_call_id())
+            .collect();
+        assert_eq!(
+            visible,
+            ["before", "before", "recent", "recent", "partial", "partial", "pending"]
+        );
+        assert_eq!(turn(&mut s, &messages).messages, next.messages);
+    }
+
+    #[test]
     fn folding_a_block_yields_the_next_tier_up() {
         let mut s = session();
         let msgs = conversation(4, 2_000);
@@ -2706,6 +2797,7 @@ mod tests {
         let block = first.blocks[0];
         assert_eq!(s.state().blocks[0].tier, Tier::T1);
 
+        s.state.pending_orphan_sweep_min_ref = None;
         // Folding the block itself is the tier above what it absorbs.
         let applied = s.apply_compression(CompressRequest {
             call_id: None,
@@ -2720,6 +2812,7 @@ mod tests {
         assert_eq!(applied.blocks.len(), 1);
         let promoted = s.state().blocks.last().unwrap();
         assert_eq!(promoted.tier, Tier::T2);
+        assert_eq!(s.state.pending_orphan_sweep_min_ref, Some(1));
     }
 
     #[test]

@@ -412,15 +412,17 @@ fn convert_unchecked(body: &Value) -> Converted {
                     if block.get("is_error").and_then(Value::as_bool) == Some(true) {
                         sidecar.tool_errors.insert(id.clone(), true);
                     }
-                    if content_has_non_text(&block.get("content").cloned().unwrap_or(Value::Null)) {
+                    let mixed = content_has_non_text(block.get("content").unwrap_or(&Value::Null));
+                    if mixed {
                         sidecar.raw_blocks.insert(id.clone(), block.clone());
                     }
-                    out.push(KMessage::tool_result(
-                        id,
-                        name.as_deref().unwrap_or(""),
-                        call_id.unwrap_or_default(),
-                        text,
-                    ));
+                    let name = name.as_deref().unwrap_or("");
+                    out.push(
+                        KMessage::tool_result(id, name, call_id.unwrap_or_default(), text)
+                            .with_unrecoverable_payload(
+                                mixed && matches!(name, "compress" | "acp_compress"),
+                            ),
+                    );
                 }
                 "thinking" => {
                     let text = block

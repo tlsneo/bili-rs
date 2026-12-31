@@ -370,6 +370,16 @@ pub fn to_core(body: &Value) -> Converted {
                 }
             }
             if let Some(calls) = message.get("tool_calls").and_then(Value::as_array) {
+                // Rebuilding the slot for one pointer would drop provider signatures
+                // on parallel calls as well as non-text parts of this assistant turn.
+                let opaque = !content_is_text_only(&content)
+                    || calls.iter().any(|call| {
+                        call.as_object().is_some_and(|fields| {
+                            fields.keys().any(|k| {
+                                !matches!(k.as_str(), "id" | "type" | "function" | "index")
+                            })
+                        })
+                    });
                 for call in calls {
                     let call_id = call.get("id").and_then(Value::as_str).map(str::to_string);
                     let function = call.get("function").cloned().unwrap_or(Value::Null);
@@ -389,6 +399,9 @@ pub fn to_core(body: &Value) -> Converted {
                             name.unwrap_or(""),
                             call_id.clone().unwrap_or_default(),
                             arguments,
+                        )
+                        .with_unrecoverable_payload(
+                            opaque && matches!(name, Some("compress" | "acp_compress")),
                         ),
                         &mut cluster,
                         &mut out,
