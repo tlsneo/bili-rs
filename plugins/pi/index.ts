@@ -1,5 +1,8 @@
 import type { ExtensionAPI, ExtensionContext, ToolDefinition } from "@earendil-works/pi-coding-agent";
+import { estimateTokens } from "@earendil-works/pi-coding-agent";
+import { getCurrentSystemMessage, isContextOverflow } from "@earendil-works/pi-ai";
 import { Client } from "./client.ts";
+import { overflowWindow, preflight } from "./preflight.ts";
 import { type Footer, projection, showFooter } from "./context.ts";
 
 type ManifestTool = { name: string; description: string; input_schema: ToolDefinition["parameters"] };
@@ -11,11 +14,26 @@ function notify(ctx: ExtensionContext, text: string, level: "error" | "info") {
   else console.error(text);
 }
 
+// Non-HTTP bridges can own compaction themselves, even for a previously managed session.
+function managesCompaction(ctx: ExtensionContext) {
+  const { baseUrl, provider } = ctx.model ?? {};
+  return !baseUrl || /^https?:\/\//i.test(baseUrl) ||
+    process.env.BILI_NON_HTTP_PROVIDERS?.split(",").some(p => p.trim() === provider);
+}
+
 export default function bili(pi: ExtensionAPI) {
   const client = new Client();
   const project = projection(client);
   const projected = new Set<string>();
   let ready = false;
+  let retryWindow: number | undefined;
+  let cancelRetry: (() => void) | undefined;
+
+  pi.on("agent_settled", () => {
+    cancelRetry?.();
+    cancelRetry = undefined;
+    retryWindow = undefined;
+  });
 
   async function tool(ctx: ExtensionContext, name: string, args: unknown, toolCallId?: string) {
     const receipt = await client.call<Receipt>("tool", {
@@ -55,25 +73,45 @@ export default function bili(pi: ExtensionAPI) {
 
   pi.on("session_before_compact", async ({ reason }, ctx) => {
     if (!ready || (reason !== "threshold" && reason !== "overflow")) return;
-    // Non-HTTP bridges can own compaction themselves, even for a previously managed session.
-    const { baseUrl, provider } = ctx.model ?? {};
-    if (baseUrl && !/^https?:\/\//i.test(baseUrl)) {
-      if (!provider || !process.env.BILI_NON_HTTP_PROVIDERS?.split(",").some(p => p.trim() === provider)) return;
-    }
+    if (!managesCompaction(ctx)) return;
     const id = ctx.sessionManager.getSessionId();
     if (id && (projected.has(id) || await client.hasSession(id))) return { cancel: true };
   });
 
-  pi.on("context", async (event, ctx) => {
+  pi.on("context_with_system", async (event, ctx) => {
     if (!ready) return;
-    const id = ctx.sessionManager.getSessionId();
-    const messages = await project(ctx, event.messages);
-    projected.add(id);
-    return { messages };
+    const head = getCurrentSystemMessage(event.messages);
+    try {
+      const guard = ctx.model?.contextWindow && managesCompaction(ctx)
+        ? preflight(pi, ctx, head ? estimateTokens(head) : 0, retryWindow) : undefined;
+      retryWindow = undefined;
+      const messages = await project(ctx, event.messages.filter(m => m.role !== "system"), guard);
+      projected.add(ctx.sessionManager.getSessionId());
+      return { messages: head ? [head, ...messages] : messages };
+    } catch (error) {
+      // Pi catches hook exceptions and would otherwise send the unprojected history.
+      ctx.abort();
+      notify(ctx, `bili-rs: preflight stopped this request: ${error}`, "error");
+      return { messages: head ? [head] : [] };
+    }
   });
 
   pi.on("message_end", async ({ message }, ctx) => {
     if (!ready || message.role !== "assistant") return;
+    const id = ctx.sessionManager.getSessionId();
+    if (!cancelRetry && ctx.model && managesCompaction(ctx) && projected.has(id) &&
+        message.stopReason === "error" && isContextOverflow(message)) {
+      const limit = overflowWindow(message.errorMessage ?? "", ctx.model.contextWindow);
+      // Pi omits a failed attempt before asking to compact. Resume once only
+      // when Pi confirms it can continue without injecting another user turn.
+      cancelRetry = pi.on("agent_before_settle", (event, current) => {
+        cancelRetry?.();
+        if (event.outcome !== "error" || !event.context.canContinue || current.sessionManager.getSessionId() !== id ||
+            current.model?.id !== message.model || current.model.provider !== message.provider) return;
+        retryWindow = limit;
+        return { continue: true };
+      });
+    }
     const { input, output, cacheRead, cacheWrite } = message.usage;
     if (!input && !output && !cacheRead && !cacheWrite) return;
     await client.call("usage", {

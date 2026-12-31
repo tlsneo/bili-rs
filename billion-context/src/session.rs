@@ -460,6 +460,91 @@ impl Session {
         self.fold_input = FoldInput::new(messages);
     }
 
+    /// Select an emergency fold from the last projected view, never the raw archive.
+    pub fn preflight_range(
+        &mut self,
+        mut messages: Vec<Message>,
+    ) -> Option<(RequestedRange, Vec<Message>)> {
+        // Cold Pi anchors use original IDs. Match the exact order and IDs of this projection.
+        self.restore_view(&messages);
+        // The opening user turn is pinned by Prune. Never summarize away the live request.
+        let mut users = messages.iter_mut().filter(|m| m.role == Role::User);
+        if let Some(first) = users.next() {
+            first.unrecoverable_payload = true;
+        }
+        if let Some(last) = users.next_back() {
+            last.unrecoverable_payload = true;
+        }
+        let mut config = self.config.clone();
+        for relax in [false, true] {
+            if relax {
+                config.preserve_recent_messages = 0;
+                config.preserve_recent_tokens = 0;
+            }
+            let mut effects = Effects::default();
+            pipeline::nodes::Recommend.run(
+                &mut NodeIo {
+                    messages: &mut messages,
+                    state: &mut self.state,
+                    effects: &mut effects,
+                },
+                &PipelineContext {
+                    config: &config,
+                    policy: self.policy.as_ref(),
+                    estimator: self.estimator.as_ref(),
+                    token_count: 0,
+                    render: RenderStrategy::None,
+                    view: self.view,
+                    reconcile: false,
+                    now: 0,
+                },
+            );
+            // Prefer the largest ordinary range. Only then relax the soft tail, oldest first.
+            if !relax {
+                effects.ranges.sort_by_key(|r| std::cmp::Reverse(r.tokens));
+            }
+            let protected = crate::recommend::protected_refs(&messages, &self.state, &config);
+            let view = FoldView::new(&self.state, &self.fold_input, &self.state.protected_refs);
+            for r in effects.ranges {
+                let range = RequestedRange {
+                    start: Boundary::Message(r.start),
+                    end: Boundary::Message(r.end),
+                    topic: None,
+                    summary: String::new(),
+                };
+                let Ok(plan) = view.fold_plan(&range) else {
+                    continue;
+                };
+                if !plan.absorb.is_empty()
+                    || plan.direct.iter().any(|id| {
+                        self.state
+                            .refs
+                            .ref_of(id)
+                            .is_none_or(|r| protected.contains(&r))
+                    })
+                {
+                    continue;
+                }
+                let ids: HashSet<_> = plan.direct.iter().collect();
+                let source: Vec<_> = messages
+                    .iter()
+                    .filter(|m| ids.contains(&m.id))
+                    .cloned()
+                    .collect();
+                if source.len() == ids.len()
+                    && !source.iter().any(Message::has_unrecoverable_payload)
+                {
+                    return Some((range, source));
+                }
+            }
+        }
+        if !config.tiers.enabled || self.state.active_blocks().nth(1).is_none() {
+            return None;
+        }
+        let view = FoldView::new(&self.state, &self.fold_input, &self.state.protected_refs);
+        view.preflight_distillation(&messages)
+    }
+
     /// Keep the fingerprint index in step with what the host currently holds.
     ///
     /// Entries are kept while the message is either still live or covered by an
@@ -813,6 +898,81 @@ impl<'a> FoldView<'a> {
             direct,
             plain,
         })
+    }
+
+    // TS #2952: when raw ranges run out, merge visible summaries in wire order.
+    // Count the intervening text too: a block span is not just its two endpoints.
+    fn preflight_distillation(
+        &self,
+        messages: &[Message],
+    ) -> Option<(RequestedRange, Vec<Message>)> {
+        const SOURCE_CHARS: usize = 60_000;
+        let tiers: HashMap<_, _> = self.state.active_blocks().map(|b| (b.id, b.tier)).collect();
+        for tier in [Tier::T1, Tier::T2] {
+            let mut first = None;
+            let mut last = None;
+            let mut chars = 0;
+            for m in messages {
+                let block = m
+                    .summary_of_block
+                    .and_then(|id| tiers.get(&id).map(|&t| (id, t)));
+                let size = m.content.payload().chars().count();
+                // A lower tier would change the promotion target. Start a new run instead.
+                if m.has_unrecoverable_payload()
+                    || block.is_some_and(|(_, t)| t < tier)
+                    || chars + size > SOURCE_CHARS
+                {
+                    if last.is_some() {
+                        break;
+                    }
+                    first = None;
+                    chars = 0;
+                }
+                if let Some((id, t)) = block
+                    && t == tier
+                    && size <= SOURCE_CHARS
+                {
+                    if first.is_some() {
+                        last = Some(id);
+                    } else {
+                        first = Some(id);
+                    }
+                }
+                if first.is_some() {
+                    chars += size;
+                }
+            }
+            let (Some(start), Some(end)) = (first, last) else {
+                continue;
+            };
+            let range = RequestedRange {
+                start: Boundary::Block(start),
+                end: Boundary::Block(end),
+                topic: None,
+                summary: String::new(),
+            };
+            let Ok(plan) = self.fold_plan(&range) else {
+                continue;
+            };
+            let absorbed: HashSet<_> = plan
+                .absorb
+                .iter()
+                .map(|&i| self.state.blocks[i].id)
+                .collect();
+            let direct: HashSet<_> = plan.direct.iter().collect();
+            let source: Vec<_> = messages
+                .iter()
+                .filter(|m| match m.summary_of_block {
+                    Some(id) => absorbed.contains(&id),
+                    None => direct.contains(&m.id),
+                })
+                .cloned()
+                .collect();
+            if absorbed.len() >= 2 && source.len() == absorbed.len() + direct.len() {
+                return Some((range, source));
+            }
+        }
+        None
     }
 
     fn fold_plan(&self, range: &RequestedRange) -> Result<FoldPlan, (RangeErrorKind, String)> {
@@ -1404,6 +1564,12 @@ mod tests {
                 .filter_map(|m| m.summary_of_block)
                 .collect();
             assert_eq!(carriers, [merged, kept, outside]);
+            let mut preview = s.fork();
+            let (range, source) = preview.preflight_range(visible.messages.clone()).unwrap();
+            assert_eq!((range.start, range.end), (b(merged), b(kept)));
+            assert_eq!(source.len(), 2);
+            preview.config.tiers.enabled = false;
+            assert!(preview.preflight_range(visible.messages).is_none());
             let top = fold(&mut s, b(merged), b(kept));
             assert_eq!(s.block(top).unwrap().tier, Tier::T3);
             assert_eq!(s.decompress(&[top]).restored_messages, 7);

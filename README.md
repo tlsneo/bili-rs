@@ -11,6 +11,7 @@ Suppose you read thousands of lines of logs to fix a broken build. Once the buil
 | When using Pi | How bili-rs helps |
 | --- | --- |
 | Files, logs and tool output crowd out the current task. | Rust suggests ranges to fold. The current model chooses completed work to summarize and writes the summary. The engine checks the range before replacing it in the model's view. |
+| The model hasn't folded enough history to fit its window. | The [Pi preflight](plugins/pi/README.md) can request summaries from the current model automatically. These extra calls use billable tokens. If Pi can resume after a provider overflow, the extension can retry once with a smaller prompt. |
 | A summary leaves out a detail you need later. | The model can search active summaries with `search_context` and call `decompress` to restore a specific block's messages on the next turn. Folding never rewrites Pi's transcript. |
 | Requests get shorter, but local work still grows with the transcript. | After the initial sync, the extension normally sends only new messages to Rust. The engine stores messages individually, so updating usage never rewrites the entire session. |
 | Old sessions take up memory and disk space. | The engine deduplicates and compresses message bodies on disk. When the cache exceeds its budget, it evicts idle sessions first and reloads them on demand. |

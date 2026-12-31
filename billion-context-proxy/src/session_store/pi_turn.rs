@@ -20,6 +20,15 @@ struct Cursor {
     // Usage and fold commits advance the storage version, not Pi's message tree.
     turn: u64,
     parent: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    preflight: Option<Preflight>,
+}
+
+#[derive(Deserialize, Serialize)]
+struct Preflight {
+    version: u64,
+    digest: String,
+    summary: String,
 }
 
 // The footer never needs the transcript, summary text or artifact inventory.
@@ -61,6 +70,9 @@ fn projection(entry: &Entry, prepared: &Prepared, parent: &str) -> Vec<u8> {
         .iter()
         .map(|m| (&m.id, m.content.body()))
         .collect();
+    // Charge the final view, not the untruncated archive. Pi adds its own
+    // system message, tool declarations and image costs outside this view.
+    let mut tokens = estimate_messages_tokens(&prepared.messages);
     let mut view = Vec::with_capacity(prepared.messages.len());
     for m in &prepared.messages {
         let mut patch = Patch {
@@ -79,7 +91,9 @@ fn projection(entry: &Entry, prepared: &Prepared, parent: &str) -> Vec<u8> {
             }
             Content::ToolResult { content, .. } => {
                 if let Some(r) = entry.session.state().refs.ref_of(&m.id) {
-                    patch.tag = Some(format!("<acp type=\"tool-result\">{r}</acp>\n"));
+                    let tag = format!("<acp type=\"tool-result\">{r}</acp>\n");
+                    tokens = tokens.saturating_add(crate::prune::estimate_tokens(&tag));
+                    patch.tag = Some(tag);
                 }
                 Some(content.as_ref())
             }
@@ -92,15 +106,23 @@ fn projection(entry: &Entry, prepared: &Prepared, parent: &str) -> Vec<u8> {
     }
     #[derive(Serialize)]
     struct Reply<'a> {
+        version: u64,
+        tokens: u32,
         cursor: Cursor,
         view: Vec<Patch<'a>>,
         nudge: &'a Option<String>,
         footer: Footer,
     }
+    if let Some(nudge) = &prepared.nudge {
+        tokens = tokens.saturating_add(crate::prune::estimate_tokens(nudge));
+    }
     serde_json::to_vec(&Reply {
+        version: entry.version + 1,
+        tokens,
         cursor: Cursor {
             turn: entry.requests,
             parent: parent.to_owned(),
+            preflight: None,
         },
         view,
         nudge: &prepared.nudge,
@@ -118,6 +140,25 @@ impl Store {
             .map(Entry::footer)
     }
 
+    async fn last_pi_view(&self, key: &str) -> Result<Option<Vec<u8>>> {
+        let db = self.db.clone().ok_or("missing Pi storage")?;
+        let key = key.to_owned();
+        tokio::task::spawn_blocking(move || records::pi_view(db.as_ref(), &key))
+            .await
+            .map_err(|e| e.to_string())?
+    }
+
+    // The lock ends here, before Pi makes a potentially slow model call.
+    pub async fn pi_preflight(&self, key: &str, version: u64) -> Result<Value> {
+        let guard = self.lock_session(key).await?;
+        let entry = guard.as_ref().ok_or("missing Pi session")?;
+        let Some(plan) = self.preflight_plan(key, entry, version).await? else {
+            return Ok(Value::Null);
+        };
+        let distill = matches!(plan.range.start, Boundary::Block(_));
+        Ok(json!({"digest": plan.digest, "text": plan.text, "distill": distill}))
+    }
+
     /// None asks Pi to resend its current branch. Never append to an unknown prefix.
     pub async fn pi_turn(&self, turn: Turn) -> Result<Option<Vec<u8>>> {
         let key = &turn.conversation_id;
@@ -128,11 +169,7 @@ impl Store {
             if ack != entry.requests.to_string().as_bytes() {
                 return Ok(None);
             }
-            let db = self.db.clone().unwrap();
-            let key = key.clone();
-            return tokio::task::spawn_blocking(move || records::pi_view(db.as_ref(), &key))
-                .await
-                .map_err(|e| e.to_string())?;
+            return self.last_pi_view(key).await;
         }
         let messages = &turn.messages;
         let parent = messages
@@ -159,7 +196,18 @@ impl Store {
                 return Ok(None);
             }
             guard = self.with_messages(key, guard).await?;
-            self.project_delta(key, guard.as_mut().unwrap(), messages)
+            let entry = guard.as_mut().unwrap();
+            if let Some(fold) = &cursor.preflight {
+                if !messages.is_empty() {
+                    return Err("preflight requires an unchanged Pi cursor".into());
+                }
+                let plan = self
+                    .preflight_plan(key, entry, fold.version)
+                    .await?
+                    .ok_or("preflight range no longer available")?;
+                entry.apply_preflight(plan, fold)?;
+            }
+            self.project_delta(key, entry, messages)
         } else {
             self.initialize(&mut guard, turn.context_limit, "pi");
             let entry = guard.as_mut().unwrap();
@@ -186,9 +234,252 @@ impl Store {
     }
 }
 
+struct Plan {
+    session: Session,
+    range: RequestedRange,
+    source: Vec<Message>,
+    digest: String,
+    text: String,
+}
+
+impl Store {
+    async fn preflight_plan(&self, key: &str, entry: &Entry, version: u64) -> Result<Option<Plan>> {
+        if entry.protocol != "pi" || entry.version != version {
+            return Err("Pi session changed during preflight; retry on the current branch".into());
+        }
+        // Never re-expand clipped messages or archived tool outputs for the summary call.
+        #[derive(Deserialize)]
+        struct Visible {
+            id: String,
+            text: Option<String>,
+        }
+        #[derive(Deserialize)]
+        struct Reply {
+            view: Vec<Visible>,
+        }
+        let bytes = self
+            .last_pi_view(key)
+            .await?
+            .ok_or("missing Pi projection")?;
+        let reply: Reply = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
+        let originals: HashMap<_, _> = entry
+            .last_messages
+            .iter()
+            .map(|m| (m.id.as_str(), m))
+            .collect();
+        let mut messages = Vec::with_capacity(reply.view.len());
+        for patch in reply.view {
+            let message = if let Some(id) = patch
+                .id
+                .strip_prefix(billion_context::pipeline::nodes::SUMMARY_ID_PREFIX)
+            {
+                let mut m = Message::text(
+                    &patch.id,
+                    Role::System,
+                    patch.text.ok_or("missing Pi summary")?,
+                );
+                m.summary_of_block = Some(BlockId::parse(id).ok_or("invalid Pi summary id")?);
+                m
+            } else {
+                let &m = originals
+                    .get(patch.id.as_str())
+                    .ok_or("missing Pi message")?;
+                match patch.text {
+                    Some(body) => m.clone().with_body(&body),
+                    None => m.clone(),
+                }
+            };
+            messages.push(message);
+        }
+        let mut session = entry.session.fork();
+        let Some((range, source)) = session.preflight_range(messages) else {
+            return Ok(None);
+        };
+        let mut text = String::new();
+        for message in &source {
+            let reference = match message.summary_of_block {
+                Some(id) => Boundary::Block(id),
+                None => Boundary::Message(
+                    session
+                        .state()
+                        .refs
+                        .ref_of(&message.id)
+                        .ok_or("missing preflight ref")?,
+                ),
+            };
+            text.push_str(&format!("{reference} {}\n", render_message(message)));
+        }
+        let digest = hex_prefix(&Sha256::digest(text.as_bytes()), 32);
+        Ok(Some(Plan {
+            session,
+            range,
+            source,
+            digest,
+            text,
+        }))
+    }
+}
+
+impl Entry {
+    fn apply_preflight(&mut self, plan: Plan, fold: &Preflight) -> Result<()> {
+        let Plan {
+            mut session,
+            mut range,
+            source,
+            digest,
+            ..
+        } = plan;
+        if fold.digest != digest {
+            return Err("preflight source changed".into());
+        }
+        let summary = fold.summary.trim();
+        if let Some(reason) = summary_carry::summary_defect(summary) {
+            return Err(format!("preflight summary {reason}"));
+        }
+        let limits = &session.config().compress;
+        if !(limits.min_summary_length..=limits.max_summary_length)
+            .contains(&summary.chars().count())
+        {
+            return Err("preflight summary outside configured length limits".into());
+        }
+        let anchors = summary_carry::user_anchors(&source, (0, u32::MAX), |id| {
+            session.state().refs.ref_of(id).map(|r| r.to_string())
+        });
+        let carry = summary_carry::render_carried(&anchors, summary, Default::default());
+        range.summary =
+            summary_carry::augment(summary, carry.as_deref(), limits.max_summary_length)
+                .unwrap_or_else(|| summary.to_owned());
+        let applied = session.apply_compression(CompressRequest {
+            ranges: vec![range],
+            now: now_ms(),
+            call_id: None,
+        });
+        let id = *applied.blocks.first().ok_or("preflight fold refused")?;
+        let block = session.block(id).unwrap();
+        let carrier = billion_context::pipeline::nodes::summary_message(block);
+        if estimate_messages_tokens(&[carrier]) >= estimate_messages_tokens(&source) {
+            return Err("preflight summary would not shrink the range".into());
+        }
+        self.fold_events.push(FoldEvent {
+            at_requests: self.requests,
+            s: block.compressed_tokens as u64,
+            sigma: estimate_summary_tokens(&block.summary),
+            block: id.to_string(),
+            change_ref: session
+                .state()
+                .refs
+                .ref_of(&source[0].id)
+                .map(|r| r.index()),
+            reason: Some("auto:preflight".into()),
+        });
+        if self.fold_events.len() > 512 {
+            self.fold_events.remove(0);
+        }
+        self.session = session;
+        self.credit_fold(&applied);
+        self.metrics.fallback_applied_blocks += 1;
+        self.metrics.fold_applied += 1;
+        self.last_nudge = None;
+        self.nudge_pending = false;
+        self.nudge_ignored_counted = false;
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn preflight_revalidates_the_source_and_commits_once_even_across_restart() {
+        let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let store = Store::with_dir(dir.clone()).await;
+        let request = |op: &str, cursor, messages| Turn {
+            conversation_id: "s".into(),
+            operation_id: op.into(),
+            context_limit: 48_000,
+            model: "local".into(),
+            cursor,
+            messages,
+        };
+        let mut media = Message::text("image", Role::User, "image data ".repeat(600));
+        media.unrecoverable_payload = true;
+        let first = request(
+            "first",
+            None,
+            vec![
+                Message::text("a", Role::User, "opening ".repeat(800)),
+                media,
+                Message::tool_call("call", "read", "tool", "{}"),
+                Message::tool_result("result", "read", "tool", "source code ".repeat(700)),
+                Message::text("z", Role::User, "live task ".repeat(600)),
+            ],
+        );
+        let reply: Value =
+            serde_json::from_slice(&store.pi_turn(first).await.unwrap().unwrap()).unwrap();
+        let version = reply["version"].as_u64().unwrap();
+        let plan = store.pi_preflight("s", version).await.unwrap();
+        let text = plan["text"].as_str().unwrap();
+        assert!(text.contains("[tool call read]") && text.contains("source code"));
+        for protected in ["opening", "image data", "live task"] {
+            assert!(!text.contains(protected));
+        }
+        let digest = plan["digest"].as_str().unwrap();
+        let submit = |version, digest: &str, summary: &str| {
+            let mut cursor: Cursor = serde_json::from_value(reply["cursor"].clone()).unwrap();
+            cursor.preflight = Some(Preflight {
+                version,
+                digest: digest.into(),
+                summary: summary.into(),
+            });
+            request("commit", Some(cursor), vec![])
+        };
+        let summary = "The read tool returned source code. Continue with the latest user task.";
+        assert!(
+            store
+                .pi_turn(submit(version, "wrong", summary))
+                .await
+                .is_err()
+        );
+        assert!(
+            store
+                .pi_turn(submit(version, digest, &"x".repeat(9000)))
+                .await
+                .is_err()
+        );
+        // A concurrent tool call changes the durable version without advancing the cursor.
+        store.tool("s", 48_000, "compress", &json!({})).await;
+        assert!(
+            store
+                .pi_turn(submit(version, digest, summary))
+                .await
+                .is_err()
+        );
+        assert_eq!(store.pi_footer("s").await.unwrap().compressed, 0);
+        let current = store
+            .lock_session("s")
+            .await
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .version;
+        let commit = || submit(current, digest, summary);
+        drop(store);
+        let store = Store::with_dir(dir.clone()).await;
+        let bytes = store.pi_turn(commit()).await.unwrap().unwrap();
+        let folded: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(folded["footer"]["compressed"], 1);
+        assert!(folded["tokens"].as_u64() < reply["tokens"].as_u64());
+        drop(store);
+        let store = Store::with_dir(dir.clone()).await;
+        assert_eq!(store.pi_turn(commit()).await.unwrap().unwrap(), bytes);
+        let (raw, ..) = store
+            .tool("s", 48_000, "retrieve_raw", &json!({"block":"b1"}))
+            .await;
+        assert!(raw.contains("source code") && !raw.contains("live task"));
+        drop(store);
+        fs::remove_dir_all(dir).unwrap();
+    }
 
     #[tokio::test]
     async fn repeated_compress_failure_survives_restart_but_not_a_real_fold() {
@@ -490,6 +781,64 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn preflight_distills_visible_summaries_and_the_gap_in_wire_order() {
+        let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let store = Store::with_dir(dir.clone()).await;
+        let turn = |op: &str| Turn {
+            conversation_id: "s".into(),
+            operation_id: op.into(),
+            context_limit: 48_000,
+            model: "local".into(),
+            cursor: None,
+            messages: vec![
+                Message::text("u", Role::User, "Begin"),
+                Message::text("a", Role::Assistant, "raw A ".repeat(1000)),
+                Message::text("g", Role::Assistant, "Important gap"),
+                Message::text("b", Role::Assistant, "raw B ".repeat(1000)),
+                Message::text("ask", Role::User, "Ready?"),
+                Message::text("answer", Role::Assistant, "Yes"),
+                Message::text("end", Role::User, "Continue ".repeat(2500)),
+            ],
+        };
+        store.pi_turn(turn("first")).await.unwrap().unwrap();
+        let summary = "The assistant checked the source and recorded the new configuration.";
+        let args = json!({"content":format!("m00004–m00004 second\n{summary}\nm00002–m00002 first\n{summary}")});
+        let (_, outcome, _) = store.tool("s", 48_000, "compress", &args).await;
+        assert_eq!(outcome, Some("applied"));
+        let view = store.pi_turn(turn("second")).await.unwrap().unwrap();
+        let view: Value = serde_json::from_slice(&view).unwrap();
+        drop(store);
+        let store = Store::with_dir(dir.clone()).await;
+        let version = view["version"].as_u64().unwrap();
+        let plan = store.pi_preflight("s", version).await.unwrap();
+        assert_eq!(plan["distill"], true);
+        let text = plan["text"].as_str().unwrap();
+        assert!(text.find("second").unwrap() > text.find("Important gap").unwrap());
+        assert!(text.find("first").unwrap() < text.find("Important gap").unwrap());
+        assert!(!text.contains("raw A") && !text.contains("Continue"));
+        let mut cursor: Cursor = serde_json::from_value(view["cursor"].clone()).unwrap();
+        cursor.preflight = Some(Preflight {
+            version,
+            digest: plan["digest"].as_str().unwrap().into(),
+            summary: summary.into(),
+        });
+        let commit = Turn {
+            cursor: Some(cursor),
+            messages: vec![],
+            ..turn("merge")
+        };
+        let merged = store.pi_turn(commit).await.unwrap().unwrap();
+        let merged: Value = serde_json::from_slice(&merged).unwrap();
+        assert_eq!(merged["footer"]["tiers"], json!([0, 1, 0]));
+        let (raw, ..) = store
+            .tool("s", 48_000, "retrieve_raw", &json!({"block":"b3"}))
+            .await;
+        assert!(raw.contains("raw A") && raw.contains("raw B") && raw.contains("Important gap"));
+        drop(store);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
     async fn restarted_merge_only_folds_originals_in_the_last_pi_view() {
         let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
         let store = Store::with_dir(dir.clone()).await;
@@ -652,6 +1001,7 @@ mod tests {
         let cursor = Cursor {
             turn: 2,
             parent: "end".into(),
+            preflight: None,
         };
         for request in [
             turn("delta", Some(cursor), delta),
@@ -803,6 +1153,12 @@ mod tests {
                 .is_some_and(|t| t.contains("[truncated for context space]"))
         );
 
+        let plan = store
+            .pi_preflight("spike", reply["version"].as_u64().unwrap())
+            .await
+            .unwrap();
+        assert!(!plan["text"].as_str().unwrap().contains(&"a".repeat(10_000)));
+
         let mut preview = None;
         for op in ["first", "second", "third"] {
             let bytes = store.pi_turn(turn(op)).await.unwrap().unwrap();
@@ -855,6 +1211,7 @@ mod tests {
             Some(Cursor {
                 turn,
                 parent: parent.into(),
+                preflight: None,
             })
         };
         for (request, input, cached) in [
@@ -918,6 +1275,7 @@ mod tests {
             Some(Cursor {
                 turn: 1,
                 parent: "a".into(),
+                preflight: None,
             })
         };
         let next = store

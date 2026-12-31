@@ -1,10 +1,11 @@
 import { createHash, randomUUID } from "node:crypto";
 import type { ContextEvent, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import type { Client } from "./client.ts";
+import type { preflight } from "./preflight.ts";
 
 type Messages = ContextEvent["messages"];
 type Message = Messages[number];
-type Cursor = { turn: number; parent: string };
+type Cursor = { turn: number; parent: string; preflight?: { version: number; digest: string; summary: string } };
 type Patch = { id: string; tag?: string; text?: string };
 export type Footer = {
   compressed: number;
@@ -13,7 +14,7 @@ export type Footer = {
   tiers: [number, number, number];
   tokens: number;
 };
-type View = { cursor: Cursor; view: Patch[]; nudge?: string; footer?: Footer };
+type View = { version: number; tokens: number; cursor: Cursor; view: Patch[]; nudge?: string; footer?: Footer };
 type Checkpoint = {
   session: string;
   leaf: string;
@@ -140,24 +141,39 @@ export function showFooter(ctx: ExtensionContext, footer?: Footer) {
 
 export function projection(client: Client) {
   let previous: Checkpoint | undefined;
-  return async (ctx: ExtensionContext, messages: Messages) => {
+  return async (ctx: ExtensionContext, messages: Messages, guard?: ReturnType<typeof preflight>) => {
     const session = ctx.sessionManager.getSessionId();
     const leaf = ctx.sessionManager.getLeafId();
     const start = appendedFrom(ctx, messages, previous);
-    const sync = (offset: number) => client.call<View | { resync: true }>("turn", {
+    const sync = (offset: number, cursor?: Cursor) => client.call<View | { resync: true }>("turn", {
       conversationId: session,
       operationId: randomUUID(),
       model: ctx.model?.id ?? "unknown",
       contextLimit: ctx.model?.contextWindow || 200_000,
-      cursor: offset ? previous?.cursor : undefined,
+      cursor: cursor ?? (offset ? previous?.cursor : undefined),
       messages: messages.slice(offset).flatMap((m, i) => encode(m, offset + i)),
     });
     let reply = await sync(start);
     if ("resync" in reply && start) reply = await sync(0);
     if ("resync" in reply) throw new Error("Rust engine could not reconcile Pi history");
-    const view = apply(messages, reply);
-    showFooter(ctx, reply.footer);
-    previous = leaf ? { session, leaf, count: messages.length, cursor: reply.cursor } : undefined;
-    return view;
+    while (true) {
+      const view = apply(messages, reply);
+      showFooter(ctx, reply.footer);
+      previous = leaf ? { session, leaf, count: messages.length, cursor: reply.cursor } : undefined;
+      if (!guard || guard.fits(reply.tokens, view)) return view;
+      const { version, cursor } = reply;
+      const plan = await client.call<{ digest: string; text: string; distill: boolean } | null>("preflight", {
+        conversationId: session, version,
+      });
+      if (!plan) {
+        // TS #7537: an estimate is not a provider rejection. Let the first request through.
+        if (!guard.retrying) return view;
+        throw new Error("no safe range after overflow; reduce the latest input or use a larger model window");
+      }
+      const summary = await guard.summarize(plan.text, plan.distill);
+      const next = await sync(messages.length, { ...cursor, preflight: { version, digest: plan.digest, summary } });
+      if ("resync" in next) throw new Error("Pi history changed during preflight; retry on the current branch");
+      reply = next;
+    }
   };
 }

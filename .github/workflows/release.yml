@@ -42,7 +42,7 @@ jobs:
           fi
           cargo build --release --locked -p billion-context-proxy
           mkdir -p bili-rs-pi/bin
-          cp plugins/pi/{package.json,index.ts,context.ts,client.ts,README.md} LICENSE bili-rs-pi/
+          cp plugins/pi/{package.json,index.ts,context.ts,preflight.ts,client.ts,README.md} LICENSE bili-rs-pi/
           cp target/release/billion-context-proxy bili-rs-pi/bin/
           bili-rs-pi/bin/billion-context-proxy --version | grep -Fx "billion-context-proxy $version"
           COPYFILE_DISABLE=1 tar -czf "bili-rs-pi-v$version-$platform.tar.gz" bili-rs-pi

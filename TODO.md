@@ -6,8 +6,8 @@
 
 ## 0. 当前已完成的基础能力
 
-- [x] Pi 插件通过 UDS 接入 Rust、按 Pi 原生 Session ID 隔离、增量同步和重启恢复：`plugins/pi/context.ts:141-162`、`billion-context-proxy/src/session_store/pi_turn.rs:112-166`。
-- [x] Pi 已接管会话后取消 Pi 自动 threshold/overflow compact，但保留手动 `/compact`：`plugins/pi/index.ts:56-65`；原版对应 `refers/billion-context-v0.1.219/src/agent/pi.ts:1351-1395`。
+- [x] Pi 插件通过 UDS 接入 Rust、按 Pi 原生 Session ID 隔离、增量同步和重启恢复：`plugins/pi/context.ts::projection`、`billion-context-proxy/src/session_store/pi_turn.rs::pi_turn`。
+- [x] Pi 已接管会话后取消 Pi 自动 threshold/overflow compact，但保留手动 `/compact`：`plugins/pi/index.ts` 的 `session_before_compact`；原版对应 `refers/billion-context-v0.1.219/src/agent/pi.ts:1351-1395`。
 - [x] 多层摘要的可见范围合并、跨层级自动拆分、不可恢复媒体保护：`billion-context/src/session.rs::fold_plan`、相关回归测试。
 - [x] 迁移旧 TS SQLite + Pi JSONL 到独立 redb，并做冷启动校验：`migrate.py`、`billion-context-proxy/src/session_store/pi_import.rs`。
 - [x] 按需原文读取、重启后继续使用：`retrieve_raw`、`billion-context-proxy/src/session_store.rs` 的归档读取路径。
@@ -32,7 +32,7 @@
 |---:|---|---|---|---|
 | 08 | **近期保护完整对齐**：`preserveRecentMessages`、`preserveRecentTokens`、最后用户消息、tool pair，以及 `protectedLatestTools` | `refers/billion-context-v0.1.219/kernel/src/protected.ts:127-190, 346-558`、`kernel/src/recommend.ts:95-160` | `issue5604-anthropic-egress-user-tail.test.ts` | `[~]` Rust 有基础 recent/tool pair 保护，缺少原版可配置 tool pattern 语义 |
 | 09 | **大型工具结果的 recent 例外**：`read`、`bash`、`decompress`、`search_context` 等结果仍可立即进入可折叠范围 | `refers/billion-context-v0.1.219/kernel/src/protected.ts:127-190` | `issue5604-anthropic-egress-user-tail.test.ts` | `[ ]` |
-| 10 | **输出空间预留与发送前预检**：按模型 `maxOutput`/provider 规则预留上下文，超限前先走安全折叠或明确失败 | `refers/billion-context-v0.1.219/src/util.ts:613-783`、`src/server/handle.ts:3308-3349, 3805-3874` | `preflight-fail-fast.test.ts`、`issue1195-overflow-refold.test.ts` | `[ ]`；Pi 直连路径需先确认哪些 provider 规则适用，不能照搬 HTTP proxy |
+| 10 | **输出空间预留与发送前预检**：按模型 `maxOutput`/provider 规则预留上下文，超限前先走安全折叠或明确失败 | `refers/billion-context-v0.1.219/src/util.ts:613-783`、`src/server/handle.ts:3308-3349, 3805-3874` | `preflight-fail-fast.test.ts`、`preflight-compress.test.ts`、`issue4205-output-headroom-caliber.test.ts`、`issue1195-overflow-refold.test.ts`、`issue2952-preflight-tier-recovery.test.ts` | `[x]` `plugins/pi/preflight.ts`、`plugins/pi/index.ts`、`plugins/pi/context.ts`；`billion-context/src/session.rs::preflight_range`、`billion-context-proxy/src/session_store/pi_turn.rs` 冷读与并发校验、`plugins/pi/smoke.test.mjs`。按可见视图预检，必要时主动摘要；上游确认超限且 Pi 允许继续时最多重试一次 |
 | 11 | **折叠前原子预检**：在提交 redb 前完成所有会改变可见视图的校验，避免先写入再发现 413/无收益 | `refers/billion-context-v0.1.219/src/stream.ts:1588-1687` | `issue1819-regurgitation-guard.test.ts` | `[ ]` |
 | 12 | **恢复后的原地重折叠**：`decompress` 后允许在满足完整覆盖条件时更新原 block，而不是只能创建新 block | `refers/billion-context-v0.1.219/kernel/src/refold.ts:16-94`、`kernel/src/compress.ts:1900-1935` | `refold-wiring.test.ts` | `[~]` Rust 有 `restored_inline` 和基础恢复，需核对原地更新语义 |
 | 13 | **失效引用与恢复阶梯**：旧 block/branch/ref 不可用时给出当前可执行范围，并避免重复投递旧范围 | `refers/billion-context-v0.1.219/kernel/src/compress.ts:422-704`、`kernel/src/unit-projection.ts:708-797` | `issue3126-no-visible-context.test.ts`、`issue5656-single-shot-sidecar.test.ts` | `[~]` 已处理一部分 stale/consumed 范围，仍缺原版 recovery ladder |
@@ -73,8 +73,8 @@
 
 | 版本 | 范围 | 目的 |
 |---|---|---|
-| `0.2.6` | 01–07 | 先消灭重复失败和压缩死循环 |
-| `0.2.7` | 08–13 | 保护范围、预检、恢复后的安全折叠 |
+| `0.2.6` | 01–03、10、04–07 | 先处理重复失败、超限和压缩死循环 |
+| `0.2.7` | 08–09、11–13 | 保护范围、提交前校验、恢复后的安全折叠 |
 | `0.2.8` | 14–19 | 让历史真的可搜索、可恢复 |
 | `0.2.9` | 20–24 | Pi 生命周期和诊断一致性 |
 | `0.3.0` | 25–28 | 只实现确认需要的可选能力 |

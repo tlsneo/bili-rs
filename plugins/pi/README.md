@@ -41,17 +41,25 @@ pi install ./plugins/pi
 ## 工作方式
 
 - 首次使用自动启动 `billion-context-proxy pi`。优先使用 `BILI_RS_BIN` 指定的可执行文件，然后依次查找安装包的 `bin/billion-context-proxy`、源码仓库的 `target/release/billion-context-proxy` 和 `PATH`。多个 Pi 共享一个进程，按 Pi 原生 Session ID 隔离，不按项目目录分组。所有连接断开 5 分钟后服务退出。
-- `context` 回调首次同步当前分支；同一进程内正常追加只发新增内容。切换分支、编辑、原生压缩、重开 Pi 或游标失效时重新核对。Rust 提交后返回可见消息的引用、标签和替换内容。Pi 原始会话不写入这些标签。Pi 自己仍会在回调前复制消息，增量同步不等于整个 Pi 只处理增量。
-- Pi 可能在 `context` 回调前按完整历史触发自动压缩。只有当前会话已成功同步或 Rust 确认接管时，扩展才取消 Pi 的阈值和溢出自动压缩。手动 `/compact` 不受影响。非 HTTP(S) 模型默认保留原生压缩，除非其提供商列在 `BILI_NON_HTTP_PROVIDERS`（逗号分隔）中且会话已接管。
+- `context_with_system` 回调首次同步当前分支；同一进程内正常追加只发新增内容。切换分支、编辑、原生压缩、重开 Pi 或游标失效时重新核对。Rust 提交后返回可见消息的引用、标签和替换内容。Pi 原始会话不写入这些标签。Pi 自己仍会在回调前复制消息，增量同步不等于整个 Pi 只处理增量。
+- Pi 可能在 `context_with_system` 回调前按完整历史触发自动压缩。只有当前会话已成功同步或 Rust 确认接管时，扩展才取消 Pi 的阈值和溢出自动压缩。手动 `/compact` 不受影响。非 HTTP(S) 模型默认保留原生压缩，除非其提供商列在 `BILI_NON_HTTP_PROVIDERS`（逗号分隔）中且会话已接管。
 - `/acp` 的 `Last prompt` 是最近一次请求上报的输入量，包含缓存，不含这次生成的回答。没有本轮用量时显示 `Estimated`，只估算折叠、过滤和恢复截断预览后的可见内容及系统和工具开销。`Session totals` 是会话累计值，缓存已计入输入。
 - 压缩提醒优先使用模型上报的输入量，成功折叠的部分只扣一次，不改累计用量。没有可用报告时，默认连续两轮只估算、不触发高压提醒，第三轮起按估算判断。可在 `compress` 中设置 `requireUsageSampleForPressure`（默认 `true`）和 `maxEstimateHoldRounds`（默认 `2`）。这不影响常规增长提醒或发送前的超窗保护。
 - 模型通过 `compress` 提交范围和摘要。`search_context` 搜索活动摘要，`decompress` 从下一轮起展开指定块；只读归档原文用 `retrieve_raw`。大工具输出可用 `artifact_info`、`artifact_read`、`artifact_search` 查询。`acp_status` 和 `acp_cache` 分别查看压缩状态和模型报告的累计用量。
-- Socket 断开时，扩展尝试重连并重发同一操作。若仍失败，Pi 会报告扩展错误，可能继续使用未折叠的上下文。可在安装目录运行 `./bin/billion-context-proxy pi` 查看启动错误。
+- Socket 断开时，扩展尝试重连并重发同一操作。已接管会话的投影失败时，扩展中止本次请求，避免 Pi 退回完整历史。升级时请同时更新扩展和 Rust 服务；旧服务仍在运行时，应先退出所有 Pi，等服务退出后再重开。
+
+## 发送前预检与费用
+
+已接管的请求会在本地估算最终可见内容、系统提示、工具声明和图片的用量。输入和输出共用窗口时，按模型的 `maxTokens` 预留输出空间，最多预留窗口的 25%。`anthropic-messages` 仅在直连 `api.anthropic.com` 或模型 ID 为 `claude-*` 时免预留。
+
+- **预检本身不调用模型**。预计装不下时，即使主模型没有调用 `compress`，扩展也可通过 Pi 单独调用当前模型生成摘要，**按当前提供商计费**，Pi 记录为 `bili-rs-preflight`。每次预检最多 16 次摘要请求，其中合并旧摘要最多 6 次。
+- Rust 优先折叠旧消息，必要时放宽近期保护，但保留开场和最新用户消息、不可恢复的媒体及工具配对。原文不足时可合并 T1 或 T2 摘要。提交前重新核对会话版本和原文范围，摘要必须缩小所选内容。
+- 仅估算超限、又没有安全范围时，让提供商判断一次。若 Pi 识别到上游超限、已移除失败响应并允许继续，扩展会尝试缩小上下文，最多重试一次。摘要失败、会话变化或确认超限后仍无安全范围时，本次请求可能中止；可缩短最新输入或换用更大窗口的模型。已有会话和原文仍在。
 
 默认 Socket 为 `~/.local/state/bili-rs/pi.sock`，数据在 `~/.local/share/bili-rs/sessions/pi/`，配置在 `~/.config/bili-rs/config.json`。支持 XDG 目录；`BILI_SESSIONS_DIR` 指定会话父目录，`BILI_CONFIG_FILE` 指定配置文件。修改配置后需重启 Rust 服务。不会自动导入原版数据库。需要保留旧摘要时，请使用源码仓库的[离线迁移脚本](https://github.com/tlsneo/bili-rs/blob/main/docs/migrate.md)。
 
 ## 本地验证
 
-在源码仓库构建后运行 `node --test plugins/pi/smoke.test.mjs`。发布流程使用 Node.js 24 和 Pi 1.10.0，在临时目录安装插件、启动真实 Pi CLI 和 Rust 服务，用本机模拟模型验证折叠与恢复，不使用个人密钥。
+在源码仓库构建后运行 `node --test plugins/pi/smoke.test.mjs`。发布流程使用 Node.js 24 和 Pi 1.10.0，在临时目录安装插件、启动真实 Pi CLI 和 Rust 服务，用本机模拟模型验证折叠、恢复、预检和超限重试，不使用个人密钥。
 
 [架构决策](https://github.com/tlsneo/bili-rs/blob/main/docs/adr/0001-pi-local-context-engine.md)

@@ -5,11 +5,12 @@ import { once } from "node:events";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { executable } from "./client.ts";
+import { inputLimit, overflowWindow, preflight } from "./preflight.ts";
 import test from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { promisify } from "node:util";
 
-test("Pi folds and unfolds the model view without editing its session", async t => {
+async function runPi(t, scenario, maxTokens = 2048) {
   const cwd = realpathSync(mkdtempSync("/tmp/bili-pi-"));
   const agent = `${cwd}/agent`;
   mkdirSync(agent);
@@ -31,18 +32,25 @@ test("Pi folds and unfolds the model view without editing its session", async t 
   }
 
   const views = [];
+  const pinned = scenario === "pinned" || scenario === "pinnedOverflow";
   const summary = "The previous assistant confirmed Oceanmark reads the local file. The configuration question is resolved.";
   const server = createServer(async (req, res) => {
     let body = "";
     for await (const chunk of req.setEncoding("utf8")) body += chunk;
     const n = views.push(JSON.parse(body));
-    const call = n === 2 ? ["compress", { content: `m00002–m00002 config\n${summary}` }]
+    const summarize = !views.at(-1).tools?.length;
+    if (!summarize && ((["overflow", "pinnedOverflow"].includes(scenario) && n === 2) || (scenario === "rejected" && n >= 2))) {
+      res.writeHead(400, { "content-type": "application/json" });
+      return res.end(JSON.stringify({ error: { message: "This model's maximum context length is 32000 tokens. However, you requested 42000 tokens." } }));
+    }
+    const call = scenario !== "manual" ? null : n === 2 ? ["compress", { content: `m00002–m00002 config\n${summary}` }]
       : n === 3 ? ["decompress", { blockId: "b1" }] : null;
     // Cross Pi's automatic compaction threshold before the next process resumes.
     const delta = call ? {
       tool_calls: [{ index: 0, type: "function", id: `t${n}`,
         function: { name: call[0], arguments: JSON.stringify(call[1]) } }],
-    } : { content: n === 1 ? "RAW_MARKER " + "source text. ".repeat(11_000) : "finished" };
+    } : { content: n === 1 ? "RAW_MARKER " + "source text. ".repeat(pinned ? 1 : 11_500)
+      : summarize ? (scenario === "invalid" ? "done" : summary) : "finished" };
     res.writeHead(200, { "content-type": "text/event-stream" });
     const send = choice => res.write(`data: ${JSON.stringify({ id: `r${n}`, model: "mock", choices: [{ index: 0, ...choice }] })}\n\n`);
     send({ delta: { role: "assistant", ...delta } });
@@ -55,21 +63,96 @@ test("Pi folds and unfolds the model view without editing its session", async t 
   await promisify(execFile)("pi", ["install", import.meta.dirname], { cwd, env });
   writeFileSync(`${agent}/models.json`, JSON.stringify({ providers: { local: {
     baseUrl: `http://127.0.0.1:${server.address().port}/v1`, api: "openai-completions",
-    apiKey: "local", models: [{ id: "mock", contextWindow: 48_000 }],
+    apiKey: "local", models: [{ id: "mock", contextWindow: 48_000, maxTokens }],
   } } }));
   const session = `${cwd}/chat.jsonl`;
-  for (const prompt of ["begin", "continue"]) {
+  for (const prompt of ["begin", pinned ? "continue " + "大".repeat(37_000) : "continue"]) {
     const run = promisify(execFile)("pi", ["--no-approve", "--no-builtin-tools", "--no-context-files",
       "--no-skills", "--no-mcp", "--provider", "local", "--model", "mock", "--session", session, "-p", prompt], { cwd, env });
     run.child.stdin.end();
-    const { stdout } = await run;
+    const { stdout, stderr } = await run.catch(error => {
+      if (!["invalid", "rejected", "pinnedOverflow"].includes(scenario) || prompt === "begin") throw error;
+      return error;
+    });
     if (prompt === "begin") assert.match(stdout, /RAW_MARKER/);
+    else if (scenario === "invalid") assert.match(stderr, /bili-rs:.*preflight/i);
+    else if (scenario === "pinnedOverflow") assert.match(stderr, /no safe range after overflow/);
+    else if (scenario === "rejected") assert.doesNotMatch(stdout, /finished/);
+    else assert.match(stdout, /finished/);
   }
+  const history = readFileSync(session, "utf8");
+  assert.doesNotMatch(history, /<acp tokens=|"type":"compaction"/);
+  assert.match(history, /RAW_MARKER/);
+  if (scenario !== "manual" && !pinned) assert.match(history, /"kind":"bili-rs-preflight"/);
+  return views;
+}
+
+test("Pi folds and unfolds the model view without editing its session", async t => {
+  const views = await runPi(t, "manual");
   assert.equal(views.length, 4, "Pi must not send a separate native compaction request");
   assert.ok(views[0].tools.some(t => t.function.name === "compress"));
   assert.match(JSON.stringify(views[1].messages), /m00002/);
   assert.match(JSON.stringify(views[2].messages), /\[b1\].*Oceanmark/);
   assert.doesNotMatch(JSON.stringify(views[2].messages), /RAW_MARKER/);
   assert.match(JSON.stringify(views[3].messages), /RAW_MARKER/);
-  assert.doesNotMatch(readFileSync(session, "utf8"), /<acp tokens=/);
 });
+
+test("an estimate alone cannot block a protected prompt with no safe fold", async t => {
+  const views = await runPi(t, "pinned", 12_000);
+  assert.equal(views.length, 2);
+  assert.ok(views[1].tools.length);
+  assert.ok(JSON.stringify(views[1].messages).includes("大".repeat(37_000)));
+});
+
+test("Pi never repeats an unchanged prompt after confirmed overflow", async t => {
+  const views = await runPi(t, "pinnedOverflow", 12_000);
+  assert.equal(views.length, 2);
+});
+
+test("summary chunks share the call budget and keep Unicode intact", async () => {
+  const chunks = [];
+  const guard = preflight({ appendUsage() {} }, {
+    model: { contextWindow: 1_000, maxTokens: 100 },
+    modelRegistry: { async complete(_, { messages }) {
+      chunks.push(messages[0].content);
+      return { stopReason: "stop", content: [{ type: "text", text: "summary ".repeat(8) }] };
+    } },
+  }, 0);
+  const text = "A".repeat(2399) + "🧐中文";
+  await guard.summarize(text, true);
+  assert.deepEqual(chunks, ["A".repeat(2399), "🧐中文"]);
+  for (let i = 2; i < 6; i++) await guard.summarize("record", true);
+  await assert.rejects(guard.summarize("record", true), /call limit/);
+  assert.equal(chunks.length, 6);
+});
+
+test("only known Anthropic routes skip the capped output reservation", () => {
+  const wrapper = { api: "anthropic-messages", id: "other", baseUrl: "https://wrapper.invalid", maxTokens: 20_000 };
+  assert.equal(inputLimit(wrapper, 100_000), 80_000);
+  assert.equal(inputLimit(wrapper, 48_000), 36_000);
+  assert.equal(inputLimit(wrapper, 20_000), 20_000);
+  assert.equal(inputLimit({ ...wrapper, id: "claude-x" }, 100_000), 100_000);
+  assert.equal(inputLimit({ ...wrapper, baseUrl: "https://api.anthropic.com/v1" }, 100_000), 100_000);
+  assert.equal(inputLimit({ ...wrapper, id: "claude-x", api: "openai-completions" }, 100_000), 80_000);
+  assert.equal(overflowWindow("prompt is too long: 89000 tokens > 64,000 maximum", 100_000), 64_000);
+  assert.equal(overflowWindow("maximum context length of 32,768 tokens", 100_000), 32_768);
+  assert.equal(overflowWindow("context window exceeded; max tokens: 4096", 100_000), 100_000);
+});
+
+for (const scenario of ["reserve", "overflow", "invalid", "rejected"]) {
+  test(`Pi preflight: ${scenario} without a model compress tool call`, async t => {
+    const retry = scenario === "overflow" || scenario === "rejected";
+    const views = await runPi(t, scenario, retry ? 2048 : 12_000);
+    const summaries = views.filter(v => !v.tools?.length);
+    assert.ok(summaries.length > 0 && summaries.length <= 16);
+    assert.match(JSON.stringify(summaries[0].messages), /RAW_MARKER/);
+    const main = views.filter(v => v.tools?.length);
+    assert.equal(main.length, retry ? 3 : scenario === "invalid" ? 1 : 2);
+    if (scenario === "invalid") return;
+    if (retry) assert.match(JSON.stringify(main[1].messages), /RAW_MARKER/);
+    const last = JSON.stringify(main.at(-1).messages);
+    assert.match(last, /\[b1\].*Oceanmark/);
+    assert.match(last, /continue/);
+    assert.doesNotMatch(last, /RAW_MARKER/);
+  });
+}

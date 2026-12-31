@@ -19,6 +19,7 @@ pub fn router() -> io::Result<Router> {
     Ok(Router::new()
         .route("/__bili/plugin/manifest", get(manifest))
         .route("/__bili/plugin/turn", post(turn))
+        .route("/__bili/plugin/preflight", post(preflight))
         .route("/__bili/plugin/tool", post(plugin_tool_handler))
         .route("/__bili/plugin/status", get(plugin_status_handler))
         .route("/__bili/plugin/usage", post(usage))
@@ -47,6 +48,23 @@ async fn turn(
             Json(json!({"error":error})),
         )
             .into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Preview {
+    conversation_id: String,
+    version: u64,
+}
+
+async fn preflight(State(store): State<Store>, Json(request): Json<Preview>) -> Response {
+    match store
+        .pi_preflight(&request.conversation_id, request.version)
+        .await
+    {
+        Ok(plan) => Json(plan).into_response(),
+        Err(error) => (StatusCode::CONFLICT, Json(json!({"error": error}))).into_response(),
     }
 }
 
