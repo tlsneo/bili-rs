@@ -281,6 +281,11 @@ pub trait Policy: Send + Sync + 'static {
         name == "compress" || name == "acp_compress"
     }
 
+    /// Text the host prepends to a summary outside the kernel, charged before commit.
+    fn summary_prefix(&self, _id: crate::BlockId) -> String {
+        String::new()
+    }
+
     /// Reuse the host's argument grammar for receipt matching. The flag identifies
     /// plain line-form message ranges, the only form eligible for recall pointers.
     fn compress_spans(&self, _arguments: &str) -> (Vec<(crate::Boundary, crate::Boundary)>, bool) {

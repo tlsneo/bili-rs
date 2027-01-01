@@ -858,7 +858,7 @@ impl Store {
         let mut config = self.config.clone();
         config.model_context_limit = context_limit;
         Session::new(config)
-            .with_policy(ReceiptPolicy)
+            .with_policy(ReceiptPolicy { pi: protocol == "pi" })
             .with_estimator(FnEstimator(crate::prune::estimate_tokens))
             .with_view_mode(billion_context::ViewMode::Send)
             // Pi owns stable ids even across full resyncs. Only wire clients need content matching.
@@ -975,11 +975,12 @@ impl Store {
         if let Some(entry) = guard.as_ref()
             && entry.last_messages.is_empty()
             && !entry.history.rows.is_empty()
-            && let Some(db) = self.db.clone()
+            && self.db.is_some()
         {
             let id = key.to_owned();
+            let store = self.clone();
             guard = tokio::task::spawn_blocking(move || {
-                guard.as_mut().unwrap().load_active(db.as_ref(), &id)?;
+                guard.as_mut().unwrap().load_active(&store, &id)?;
                 Ok::<_, String>(guard)
             })
             .await
@@ -1019,10 +1020,10 @@ impl Store {
             let change = if project {
                 let id = key.to_owned();
                 let meta = meta.clone();
-                let reader = db.clone();
+                let store = self.clone();
                 let (updated, change) = tokio::task::spawn_blocking(move || {
                     let change = entry.change(&id, &meta)?;
-                    entry.compact(reader.as_ref(), &id)?;
+                    entry.compact(&store, &id)?;
                     Ok::<_, String>((entry, change))
                 })
                 .await
@@ -1343,6 +1344,26 @@ impl Store {
         Ok(prepared)
     }
 
+    fn replay_artifacts(
+        &self,
+        session: &Session,
+        messages: &mut [Message],
+    ) -> (HashSet<billion_context::MessageId>, u64) {
+        let Some(artifacts) = &self.artifacts else {
+            return (HashSet::new(), 0);
+        };
+        let pins = if self.config.protected_tools.is_empty()
+            && self.config.protected_latest_tools.is_empty()
+        {
+            HashSet::new()
+        } else {
+            session.hard_protected_ids(messages)
+        };
+        let eligible = messages.iter_mut().filter(|m| !pins.contains(&m.id));
+        let count = apply_existing_stubs(eligible, artifacts, &self.prune_policy);
+        (pins, count)
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn project(
         &self,
@@ -1365,18 +1386,7 @@ impl Store {
         // A raw estimate alone must never make a previously-pruned conversation
         // look unpruned again.
         let mut supplied = messages.to_vec();
-        let pins = if self.artifacts.is_some()
-            && (!self.config.protected_tools.is_empty()
-                || !self.config.protected_latest_tools.is_empty())
-        {
-            entry.session.hard_protected_ids(messages)
-        } else {
-            HashSet::new()
-        };
-        let reapplied = self.artifacts.as_ref().map_or(0, |artifacts| {
-            let eligible = supplied.iter_mut().filter(|m| !pins.contains(&m.id));
-            apply_existing_stubs(eligible, artifacts, &self.prune_policy)
-        });
+        let (pins, reapplied) = self.replay_artifacts(&entry.session, &mut supplied);
         let pi = entry.protocol == "pi";
         // Pi retains hidden exchanges for replay. Budget the projection, not the archive.
         let mut projected = pi.then(|| {
@@ -3955,9 +3965,20 @@ pub fn apply_external_summaries(args: &Value, summaries: &[String]) -> Value {
     json!({ "ranges": rewritten })
 }
 
-struct ReceiptPolicy;
+struct ReceiptPolicy {
+    pi: bool,
+}
 
 impl billion_context::Policy for ReceiptPolicy {
+    fn summary_prefix(&self, id: BlockId) -> String {
+        // plugins/pi/context.ts labels each carrier; the HTTP adapters send it verbatim.
+        if self.pi {
+            format!("[{id}] ")
+        } else {
+            String::new()
+        }
+    }
+
     fn compress_spans(&self, arguments: &str) -> (Vec<(Boundary, Boundary)>, bool) {
         let Ok(args) = serde_json::from_str::<Value>(arguments) else {
             return Default::default();
@@ -4449,7 +4470,8 @@ mod tests {
             ]}]}
         ]});
         let project = |messages: &[Message]| {
-            let mut session = Session::new(Config::new(200_000)).with_policy(ReceiptPolicy);
+            let mut session =
+                Session::new(Config::new(200_000)).with_policy(ReceiptPolicy { pi: false });
             session.state_mut().pending_orphan_sweep_min_ref = Some(1);
             session
                 .process_turn(TurnInput {
@@ -4774,7 +4796,8 @@ mod tests {
 
     #[tokio::test]
     async fn a_per_call_summary_ceiling_lets_an_over_long_summary_land() {
-        let long = "The archive explains the deployment constraint in detail. ".repeat(240);
+        // Only the two messages after the pinned opening user can pay for this summary.
+        let long = "The archive explains the deployment constraint in detail. ".repeat(320);
         let body = json!({
             "messages": [
                 {"role": "user", "content": [{"type": "text", "text": long}]},
@@ -5499,10 +5522,9 @@ mod tests {
                 "tail".repeat(1_000),
             ));
         }
-        // Warm-up by itself must not hit the emergency truncation latch; use a
-        // generous limit so the later 20k prune is the only pressure event.
+        // Grow past the 60% watermark without changing the window and resetting refs.
         store
-            .prepare("prune-key", 200_000, &messages, 1_000, None)
+            .prepare("prune-key", 40_000, &messages[..3], 1_000, None)
             .await;
         let reference_before = {
             let guard = store.existing("prune-key").await;
@@ -5514,7 +5536,7 @@ mod tests {
                 .ref_of(&billion_context::MessageId::new("m3"))
         };
         let prepared = store
-            .prepare("prune-key", 20_000, &messages, 20_000, None)
+            .prepare("prune-key", 40_000, &messages, 20_000, None)
             .await;
         assert_eq!(prepared.pruned_ids, vec!["m3".to_string()]);
         let reference_after = {
@@ -5548,14 +5570,14 @@ mod tests {
         assert_eq!(status["compaction"]["prune_items"], 1);
         assert_eq!(status["compaction"]["artifact_writes"], 1);
         let (text, outcome, _) = store
-            .tool("prune-key", 20_000, "artifact_info", &json!({"ref": "m3"}))
+            .tool("prune-key", 40_000, "artifact_info", &json!({"ref": "m3"}))
             .await;
         assert_eq!(outcome, Some("success"));
         assert!(text.contains("a_"));
         let (text, outcome, _) = store
             .tool(
                 "prune-key",
-                20_000,
+                40_000,
                 "artifact_read",
                 &json!({"ref": "m3", "offset": 0, "limit": 64}),
             )
@@ -5565,13 +5587,26 @@ mod tests {
         let (text, outcome, _) = store
             .tool(
                 "prune-key",
-                20_000,
+                40_000,
                 "artifact_search",
                 &json!({"ref": "m3", "query": "q", "limit": 2}),
             )
             .await;
         assert_eq!(outcome, Some("success"));
         assert!(text.contains("hits"));
+
+        // The first-render snapshot still bills 80k chars, but only the preview can be removed.
+        let expanding = json!({"content": format!("m00002–m00003\n{}", "y".repeat(15_000))});
+        let reject = async |store: &Store| {
+            let (text, outcome, _) = store
+                .tool("prune-key", 40_000, "compress", &expanding)
+                .await;
+            assert_eq!(outcome, Some("refused"), "{text}");
+            assert!(text.contains("no net shrink"), "{text}");
+        };
+        reject(&store).await;
+        drop(store);
+        reject(&Store::with_dir(dir.clone()).await).await;
         let _ = std::fs::remove_dir_all(dir);
     }
 

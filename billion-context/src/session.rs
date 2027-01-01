@@ -207,11 +207,9 @@ struct FoldBatch {
 }
 
 impl FoldBatch {
-    fn rejection(
-        &self,
-        state: &State,
-        estimator: &dyn TokenEstimator,
-    ) -> Option<(RangeErrorKind, String)> {
+    fn rejection(&self, session: &Session) -> Option<(RangeErrorKind, String)> {
+        let state = &session.state;
+        let estimator = &session.estimator;
         let created = &state.blocks[self.first_new..];
         if created.is_empty() {
             return None;
@@ -227,10 +225,26 @@ impl FoldBatch {
         }
         // #2748: count final summaries, including host additions. A summary created and
         // absorbed in this batch cancels against its cost in the consuming block.
-        let saved: i64 = created
+        let mut saved: i64 = created
             .iter()
             .map(|b| i64::from(b.compressed_tokens) - i64::from(estimator.count(&b.summary)))
             .sum();
+        if saved > 0 && session.view == ViewMode::Send {
+            // The model sees a carrier, including its topic, not just the summary body.
+            let overhead = |b: &Block| {
+                let text = pipeline::nodes::summary_text(b, session.policy.summary_prefix(b.id));
+                i64::from(estimator.count(&text)) - i64::from(estimator.count(&b.summary))
+            };
+            saved += self
+                .retired
+                .iter()
+                .map(|&i| overhead(&state.blocks[i]))
+                .sum::<i64>();
+            saved -= created.iter().filter(|b| b.active).map(overhead).sum::<i64>();
+            if saved <= 0 && session.fold_input.render != RenderStrategy::None {
+                saved += session.removed_text_tags(created);
+            }
+        }
         if saved > 0 {
             return None;
         }
@@ -513,7 +527,7 @@ impl Session {
         let ProjectedTurn {
             messages, effects, ..
         } = turn;
-        self.index_view(&messages);
+        self.index_view(&messages, turn.render);
         // The protected zone is a property of the view the model is about to see,
         // not of the recommendation pass: `apply_compression` arrives on a later
         // call with ranges of its own choosing, and has to know which messages it
@@ -544,10 +558,10 @@ impl Session {
     /// Rebuild the fold-time tool pairing and identity indexes without advancing a turn.
     pub fn restore_view(&mut self, messages: &[Message]) {
         self.state.hard_protected = self.hard_protected_ids(messages);
-        self.index_view(messages);
+        self.index_view(messages, RenderStrategy::TextOnly);
     }
 
-    fn index_view(&mut self, messages: &[Message]) {
+    fn index_view(&mut self, messages: &[Message], render: RenderStrategy) {
         if self.reconcile {
             self.last_view = messages
                 .iter()
@@ -556,7 +570,36 @@ impl Session {
         } else {
             self.last_view.clear();
         }
-        self.fold_input = FoldInput::new(messages, self.estimator.as_ref());
+        let mut input = FoldInput::new(messages, self.estimator.as_ref(), self.view);
+        input.render = render;
+        for latch in &self.state.nudge.truncate_latch {
+            if let Some(id) = self.state.refs.raw_of(latch.r) {
+                input
+                    .previews
+                    .insert(id.clone(), self.estimator.count(&latch.text));
+            }
+        }
+        self.fold_input = input;
+    }
+
+    // Only needed if the carrier header alone would erase the batch's savings.
+    fn removed_text_tags(&self, created: &[Block]) -> i64 {
+        let removed: HashSet<_> = created.iter().flat_map(|b| &b.direct).collect();
+        self.fold_input
+            .shapes
+            .iter()
+            .filter_map(|(id, shape)| {
+                if !matches!(shape, Shape::Act | Shape::Other)
+                    || Some(id) == self.fold_input.pinned.as_ref()
+                    || !removed.contains(id)
+                {
+                    return None;
+                }
+                let r = self.state.refs.ref_of(id)?;
+                let tag = pipeline::nodes::ref_tag(r, *self.state.token_snapshot.get(&r)?, "text");
+                Some(i64::from(self.estimator.count(&tag)))
+            })
+            .sum()
     }
 
     /// Apply host size gates to the same receipt the model saw, not its archived draft.
@@ -878,7 +921,7 @@ impl Session {
             // The host records the first reason, so lead with the error that stopped the batch.
             batch.applied.errors.swap(0, i);
             true
-        } else if let Some((kind, detail)) = batch.rejection(&self.state, self.estimator.as_ref()) {
+        } else if let Some((kind, detail)) = batch.rejection(self) {
             batch.applied.errors = created
                 .iter()
                 .filter_map(|b| b.span)
@@ -933,7 +976,18 @@ impl Session {
             self.state.nudge.last_shown_tokens = 0;
             self.state.nudge.shown_by_tier.clear();
             self.state.nudge.terminal_streak = 0;
-            self.state.nudge.truncate_latch.clear();
+            // Other previews still occupy the prompt. Clearing them would re-inflate the next turn.
+            if !self.state.nudge.truncate_latch.is_empty() {
+                let folded: HashSet<_> = created
+                    .iter()
+                    .flat_map(|b| &b.direct)
+                    .filter_map(|id| self.state.refs.ref_of(id))
+                    .collect();
+                self.state
+                    .nudge
+                    .truncate_latch
+                    .retain(|l| !folded.contains(&l.r));
+            }
         }
 
         batch.applied
@@ -945,17 +999,26 @@ pub(crate) struct FoldInput {
     shapes: Vec<(MessageId, Shape)>,
     unrecoverable: HashSet<MessageId>,
     pointers: HashMap<MessageId, (usize, u32)>,
+    previews: HashMap<MessageId, u32>,
+    pinned: Option<MessageId>,
+    render: RenderStrategy,
 }
 
 impl FoldInput {
-    pub(crate) fn new(messages: &[Message], estimator: &dyn TokenEstimator) -> Self {
+    pub(crate) fn new(messages: &[Message], estimator: &dyn TokenEstimator, view: ViewMode) -> Self {
         let mut unrecoverable = HashSet::new();
         let mut pointers = HashMap::new();
+        let mut previews = HashMap::new();
         let shapes = messages
             .iter()
             .map(|m| {
                 if let Some(body) = crate::receipts::pointer_body(m) {
                     pointers.insert(m.id.clone(), (body.len(), estimator.count(body)));
+                } else if let Content::ToolResult { content, .. } = &m.content {
+                    let body = crate::strip_ref_tag(content);
+                    if body.starts_with(pipeline::ARTIFACT_STUB_PREFIX) {
+                        previews.insert(m.id.clone(), estimator.count(body));
+                    }
                 }
                 if m.has_unrecoverable_payload() {
                     unrecoverable.insert(m.id.clone());
@@ -963,10 +1026,22 @@ impl FoldInput {
                 (m.id.clone(), Shape::of(m))
             })
             .collect();
+        // Prune keeps the opening user even when the fold covers it.
+        let pinned = if view == ViewMode::Send {
+            messages
+                .iter()
+                .find(|m| m.role == Role::User)
+                .map(|m| m.id.clone())
+        } else {
+            None
+        };
         Self {
             shapes,
             unrecoverable,
             pointers,
+            previews,
+            pinned,
+            ..Self::default()
         }
     }
 }
@@ -976,6 +1051,7 @@ impl FoldInput {
 pub(crate) struct FoldView<'a> {
     state: &'a State,
     last_shapes: &'a [(MessageId, Shape)],
+    pinned: Option<&'a MessageId>,
     protected: &'a HashSet<MsgRef>,
     foldable: Vec<bool>,
     raw: HashMap<&'a MessageId, usize>,
@@ -1073,6 +1149,7 @@ impl<'a> FoldView<'a> {
         Self {
             state,
             last_shapes,
+            pinned: input.pinned.as_ref(),
             protected,
             foldable,
             raw,
@@ -1160,6 +1237,12 @@ impl<'a> FoldView<'a> {
             .filter(|&i| eligible(i) && !withdrawn.contains(&i))
             .map(|i| self.last_shapes[i].0.clone())
             .collect();
+        if plain && direct.len() == 1 && Some(&direct[0]) == self.pinned {
+            return Err((
+                RangeErrorKind::ProtectedZone,
+                "only the pinned opening user remains".into(),
+            ));
+        }
         if plain && direct.is_empty() {
             let reason = if (lo..=hi).any(eligible) {
                 "withdrawn in full instead of splitting a tool turn"
@@ -1389,6 +1472,12 @@ impl Session {
         let mut tokens = direct
             .iter()
             .filter_map(|id| {
+                if Some(id) == self.fold_input.pinned.as_ref() {
+                    return None;
+                }
+                if let Some(&tokens) = self.fold_input.previews.get(id) {
+                    return Some(tokens);
+                }
                 if let Some(&(_, tokens)) = self.fold_input.pointers.get(id) {
                     return Some(tokens);
                 }
@@ -2082,7 +2171,16 @@ mod tests {
             Message::tool_result("r1", "read", "one", "first"),
             Message::text("u", Role::User, "u".repeat(6_000)),
             Message::tool_result("r2", "read", "two", "late"),
+            Message::text("answer", Role::Assistant, "findings".repeat(800)),
         ];
+        // After the split exchange withdraws, the opening user alone cannot anchor a carrier.
+        let empty = s.fork().process_turn(TurnInput {
+            messages: &messages[..6],
+            token_count: 160_000,
+            render: RenderStrategy::None,
+            now: 1,
+        });
+        assert!(empty.ranges.is_empty());
         let turn = s.process_turn(TurnInput {
             messages: &messages,
             token_count: 160_000,
@@ -2329,7 +2427,7 @@ mod tests {
             assert_eq!(s.state.stats.compression_count, 0);
         }
         let result =
-            s.apply_compression(request(vec![range(1, 43), range(2, 7), range(90, 20_001)]));
+            s.apply_compression(request(vec![range(2, 43), range(3, 7), range(90, 20_001)]));
         assert!(result.partial && result.blocks.len() == 2, "{result:?}");
         assert_eq!(result.errors[0].kind, RangeErrorKind::UnknownRef);
 
@@ -2339,7 +2437,7 @@ mod tests {
         promotion.end = promotion.start;
         s.state.next_block = u32::MAX - 1;
         let before = s.state.clone();
-        let failed = s.apply_compression(request(vec![promotion, range(3, 50)]));
+        let failed = s.apply_compression(request(vec![promotion, range(4, 50)]));
         assert_eq!(failed.errors[0].kind, RangeErrorKind::Capacity);
         assert!(failed.blocks.is_empty() && !failed.partial && failed.tokens_compressed == 0);
         assert_eq!(s.state.covered_ids(), before.covered_ids());
@@ -2800,7 +2898,7 @@ mod tests {
     #[test]
     fn folding_a_block_yields_the_next_tier_up() {
         let mut s = session();
-        let msgs = conversation(4, 2_000);
+        let msgs = conversation(5, 2_000);
         let _ = s.process_turn(TurnInput {
             messages: &msgs,
             token_count: 500,
@@ -3111,7 +3209,7 @@ mod tests {
                 "r0",
                 "grep",
                 "call-1",
-                "src/parser.rs:1: pub mod parser;\ntests/parser.rs:4: use crate::parser;",
+                "src/parser.rs:1: pub mod parser;\ntests/parser.rs:4: use crate::parser;\ntests/parser.rs:14: let tree = parser::parse(input);",
             ),
             Message::text("a0", Role::Assistant, "found it"),
             Message::text("u1", Role::User, "show the parser"),

@@ -1449,6 +1449,66 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn fold_preflight_prices_only_the_view_it_will_replace() {
+        let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let open = || Store::with_dir_and_policy(dir.clone(), PrunePolicy::default());
+        let store = open().await;
+        let mut turn = breaker_turn("s");
+        turn.context_limit = 40_000;
+        turn.messages[0] = Message::text("opening", Role::User, "a".repeat(24_000));
+        turn.messages[1] = Message::tool_call("call", "read", "file", "{}");
+        turn.messages[2] = Message::tool_result("result", "read", "file", "x".repeat(160_000));
+        let mut next = breaker_turn("s");
+        next.operation_id = "resend".into();
+        next.messages = turn.messages.clone();
+        let reply = store.pi_turn(turn).await.unwrap().unwrap();
+        let reply: Value = serde_json::from_slice(&reply).unwrap();
+        let preview = reply["view"][2]["text"].as_str().unwrap();
+        assert!(preview.contains("[truncated for context space]"));
+        drop(store);
+
+        let store = open().await;
+        let summary = "The local measurements confirm the chart is consistent with the source data.";
+        let big_topic = "t".repeat(6_000);
+        for (start, end, topic, body) in [
+            (2, 3, "chart", "x".repeat(8_000)),
+            (1, 3, "chart", "x".repeat(8_000)),
+            (4, 4, big_topic.as_str(), summary.to_owned()),
+            // The body saves one token, but the header and Pi's [b1] cost more than the old tag.
+            (4, 4, "measure", "x".repeat(4_996)),
+        ] {
+            let args = json!({"ranges":[{
+                "start":format!("m{start:05}"), "end":format!("m{end:05}"),
+                "topic":topic, "summary":body
+            }]});
+            let (text, outcome, count) = store.tool("s", 40_000, "compress", &args).await;
+            assert_eq!((outcome, count), (Some("refused"), Some(0)), "{start}: {text}");
+            assert!(text.contains("no net shrink"), "{text}");
+        }
+        assert_eq!(store.pi_footer("s").await.unwrap().tokens, 0);
+        let args = json!({"content":format!("m00004–m00004 notes\n{summary}")});
+        let (text, outcome, _) = store.tool("s", 40_000, "compress", &args).await;
+        assert_eq!(outcome, Some("applied"), "{text}");
+        assert!(text.contains("b1"), "{text}");
+        drop(store);
+
+        // A successful fold elsewhere must not put the 160k original back in a larger window.
+        let store = open().await;
+        let bytes = store.pi_turn(next).await.unwrap().unwrap();
+        let after: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(after["view"][2]["text"].as_str(), Some(preview));
+        let args = json!({"content":format!("m00002–m00003 chart\n{summary}")});
+        let (text, outcome, _) = store.tool("s", 200_000, "compress", &args).await;
+        assert_eq!(outcome, Some("applied"), "{text}");
+        assert_eq!(
+            store.pi_footer("s").await.unwrap().tokens,
+            1250 + 1 + u64::from(crate::prune::estimate_tokens(preview))
+        );
+        drop(store);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
     async fn pi_replays_emergency_previews_before_measuring_a_resend() {
         let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
         let store = Store::with_dir_and_policy(dir.clone(), PrunePolicy::default())

@@ -174,18 +174,23 @@ pub fn summary_message_id(block: &crate::ids::BlockId) -> String {
 /// folded into another block, and a resend can never collide with one.
 pub const SUMMARY_ID_PREFIX: &str = "acp_summary_";
 
+pub(crate) fn summary_text(block: &crate::state::Block, mut text: String) -> String {
+    text.push_str(SUMMARY_HEADER);
+    if let Some(topic) = block.topic.as_deref().filter(|s| !s.is_empty()) {
+        text.push_str(" — ");
+        text.push_str(topic);
+    }
+    let body = block.summary.trim();
+    if !body.is_empty() {
+        text.push('\n');
+        text.push_str(body);
+    }
+    text
+}
+
 /// Render a block as the message that stands in for the span it covers.
 pub fn summary_message(block: &crate::state::Block) -> Message {
-    let body = block.summary.trim();
-    let topic_line = match block.topic.as_deref() {
-        Some(topic) if !topic.is_empty() => format!("{SUMMARY_HEADER} — {topic}"),
-        _ => SUMMARY_HEADER.to_string(),
-    };
-    let text = if body.is_empty() {
-        topic_line
-    } else {
-        format!("{topic_line}\n{body}")
-    };
+    let text = summary_text(block, String::new());
     let mut message = Message::new(summary_message_id(&block.id), Role::System, Content::Text(text.into()));
     message.summary_of_block = Some(block.id);
     message
@@ -580,7 +585,7 @@ impl Node for Recommend {
             io.effects.ranges.clear();
             return;
         }
-        let input = crate::session::FoldInput::new(io.messages, ctx.estimator);
+        let input = crate::session::FoldInput::new(io.messages, ctx.estimator, ctx.view);
         let view = crate::session::FoldView::new(io.state, &input, &protected);
         let mut selected = vec![false; io.messages.len()];
         for info in &compressible {
@@ -1315,16 +1320,15 @@ impl Node for RenderRefs {
             // here: reasoning rides every request but has never been part of
             // the fold arithmetic.
             let tokens = counted + io.messages[i].thinking_tokens;
-            let tag = format!(
-                "<acp tokens=\"{}\" type=\"{}\">{}</acp>\n",
-                format_tokens(tokens),
-                classify_type(&io.messages[i].content),
-                r
-            );
+            let tag = ref_tag(r, tokens, classify_type(&io.messages[i].content));
             let content = io.messages[i].content.clone();
             io.messages[i].content = content.with_body(clean).with_prefix(&tag);
         }
     }
+}
+
+pub(crate) fn ref_tag(r: crate::ids::MsgRef, tokens: u32, kind: &str) -> String {
+    format!("<acp tokens=\"{}\" type=\"{kind}\">{r}</acp>\n", format_tokens(tokens))
 }
 
 /// The three-band rule the TS kernel uses. These digits ride in the rendered

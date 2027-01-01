@@ -431,7 +431,7 @@ impl Entry {
             .collect()
     }
 
-    pub(super) fn compact(&mut self, db: &dyn Storage, key: &str) -> Result<()> {
+    pub(super) fn compact(&mut self, store: &Store, key: &str) -> Result<()> {
         self.index_visible();
         // Validate restored originals before acknowledging even a one-message unfold.
         if self
@@ -439,7 +439,7 @@ impl Entry {
             .iter()
             .any(|m| m.summary_of_block.is_some())
         {
-            return self.load_active(db, key);
+            return self.load_active(store, key);
         }
         if self.history.source == ViewSource::Cursor
             && let Some(positions) = &self.history.visible
@@ -586,7 +586,8 @@ impl Entry {
         message
     }
 
-    pub(super) fn load_active(&mut self, db: &dyn Storage, key: &str) -> Result<()> {
+    pub(super) fn load_active(&mut self, store: &Store, key: &str) -> Result<()> {
+        let db = store.db.as_deref().ok_or("missing session storage")?;
         let all;
         let positions = match &self.history.visible {
             Some(visible) => visible,
@@ -644,6 +645,11 @@ impl Entry {
                         })
                     })
                     .collect();
+                self.session.restore_view(&view);
+            } else if self.metrics.artifact_writes > 0 || self.metrics.stub_reapply_items > 0 {
+                // The wire archive contains originals, not the smaller previews sent to the model.
+                let mut view = messages.clone();
+                store.replay_artifacts(&self.session, &mut view);
                 self.session.restore_view(&view);
             } else {
                 self.session.restore_view(&messages);
