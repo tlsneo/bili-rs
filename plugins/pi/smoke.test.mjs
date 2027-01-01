@@ -52,7 +52,8 @@ async function runPi(t, scenario, maxTokens = 2048) {
       7: ["decompress", { blockId: "b1" }],
     })[n] : scenario !== "manual" ? null : n === 3 || n === 4 ? ["compress", {
       content: `m00002–m00002 config\n${summary}\nm00004–m00004 recent\n${n === 3 ? "x".repeat(20_001) : "Review complete."}`,
-    }] : n === 5 ? ["decompress", { blockId: "b1" }] : null;
+    }] : n === 5 ? ["decompress", { blockId: "b1" }]
+      : n === 6 ? ["compress", { content: "m00002–m00002\nOceanmark reads the local config file. Setup is verified." }] : null;
     // Cross Pi's automatic compaction threshold before the next process resumes.
     const delta = call ? {
       tool_calls: [{ index: 0, type: "function", id: `t${n}`,
@@ -105,7 +106,7 @@ async function runPi(t, scenario, maxTokens = 2048) {
 
 test("Pi folds and unfolds the model view without editing its session", async t => {
   const views = await runPi(t, "manual");
-  assert.equal(views.length, 6, "Pi must not send a separate native compaction request");
+  assert.equal(views.length, 7, "Pi must not send a separate native compaction request");
   assert.ok(views[0].tools.some(t => t.function.name === "compress"));
   assert.match(JSON.stringify(views[2].messages), /m00002/);
   assert.match(JSON.stringify(views[3].messages), /RAW_MARKER.*summary_too_long/);
@@ -114,6 +115,9 @@ test("Pi folds and unfolds the model view without editing its session", async t 
   assert.match(folded, /RECENT_MARKER/);
   assert.doesNotMatch(folded, /RAW_MARKER/);
   assert.match(JSON.stringify(views[5].messages), /RAW_MARKER/);
+  const refolded = JSON.stringify(views[6].messages);
+  assert.match(refolded, /\[b1\].*Setup is verified/);
+  assert.doesNotMatch(refolded, /RAW_MARKER|\[b3\]/);
 });
 
 test("Pi sweeps a failure only on a fold and keeps the newest success intact", async t => {

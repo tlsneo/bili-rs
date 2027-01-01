@@ -360,31 +360,23 @@ impl Entry {
             now: now_ms(),
             call_id: None,
         });
-        let id = *applied.blocks.first().ok_or("preflight fold refused")?;
-        let block = session.block(id).unwrap();
-        let carrier = billion_context::pipeline::nodes::summary_message(block);
-        if estimate_messages_tokens(&[carrier]) >= estimate_messages_tokens(&source) {
+        if applied.blocks.is_empty() {
+            return Err("preflight fold refused".into());
+        }
+        // One source range can restore several sibling carriers.
+        let mut tokens = 0u32;
+        for &id in &applied.blocks {
+            let carrier =
+                billion_context::pipeline::nodes::summary_message(session.block(id).unwrap());
+            tokens = tokens.saturating_add(estimate_messages_tokens(&[carrier]));
+        }
+        if tokens >= estimate_messages_tokens(&source) {
             return Err("preflight summary would not shrink the range".into());
         }
-        self.fold_events.push(FoldEvent {
-            at_requests: self.requests,
-            s: block.compressed_tokens as u64,
-            sigma: estimate_summary_tokens(&block.summary),
-            block: id.to_string(),
-            change_ref: session
-                .state()
-                .refs
-                .ref_of(&source[0].id)
-                .map(|r| r.index()),
-            reason: Some("auto:preflight".into()),
-        });
-        if self.fold_events.len() > 512 {
-            self.fold_events.remove(0);
-        }
         self.session = session;
-        self.credit_fold(&applied);
-        self.metrics.fallback_applied_blocks += 1;
-        self.metrics.fold_applied += 1;
+        self.credit_fold(&applied, Some("auto:preflight"));
+        self.metrics.fallback_applied_blocks += applied.blocks.len() as u64;
+        self.metrics.fold_applied += applied.blocks.len() as u64;
         self.last_nudge = None;
         self.nudge_pending = false;
         self.nudge_ignored_counted = false;
@@ -949,6 +941,44 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn refold_does_not_subsidize_fresh_ranges_or_survive_a_branch_edit() {
+        let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let store = Store::with_dir(dir.clone()).await;
+        let turn = |op: &str| {
+            let mut turn = breaker_turn("s");
+            turn.operation_id = op.into();
+            turn.messages[1] = Message::text("a2", Role::Assistant, "short");
+            turn
+        };
+        store.pi_turn(turn("first")).await.unwrap().unwrap();
+        let fold = json!({"content": format!("m00001–m00001\n{}", "initial details ".repeat(24))});
+        let result = store.tool("s", 200_000, "compress", &fold).await;
+        assert_eq!(result.1, Some("applied"), "{}", result.0);
+        store
+            .tool("s", 200_000, "decompress", &json!({"blockId":"b1"}))
+            .await;
+        store.pi_turn(turn("expanded")).await.unwrap().unwrap();
+        let mixed = json!({"content":"m00001–m00001\nThe initial configuration is ready for testing.\nm00002–m00002\nThe second check reported a short response."});
+        let result = store.tool("s", 200_000, "compress", &mixed).await;
+        assert!(result.0.contains("too small"), "{}", result.0);
+        assert_eq!(store.pi_footer("s").await.unwrap().decompressed, 1);
+        let mut edited = turn("edited");
+        edited.messages[0] = Message::text("a1", Role::Assistant, "new branch ".repeat(600));
+        store.pi_turn(edited).await.unwrap().unwrap();
+        drop(store);
+        let store = Store::with_dir(dir.clone()).await;
+        assert_eq!(store.pi_footer("s").await.unwrap().decompressed, 0);
+        let retry = json!({"content":"b1–b1\nThe old configuration is ready for testing."});
+        let result = store.tool("s", 200_000, "compress", &retry).await;
+        assert_eq!(result.2, Some(0), "{}", result.0);
+        let result = store.tool("s", 200_000, "compress", &fold).await;
+        assert_eq!(result.1, Some("applied"), "{}", result.0);
+        assert!(result.0.contains("b2"), "{}", result.0);
+        drop(store);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
     async fn footer_keeps_totals_when_a_block_is_unfolded() {
         let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
         let mut store = Store::with_dir(dir.clone()).await;
@@ -1007,6 +1037,55 @@ mod tests {
         assert_eq!((f.compressed, f.decompressed, f.retrieved), (1, 1, 2));
         assert_eq!(f.tiers, [0; 3]);
         assert_eq!(f.tokens, folded.tokens);
+        store
+            .pi_turn(turn("unfolded", 272_000))
+            .await
+            .unwrap()
+            .unwrap();
+        let shorter = "Local configuration was verified with a successful restart.";
+        let args = json!({"content":format!("m00002–m00002\n{shorter}")});
+        let result = store
+            .dispatch("s", 272_000, "compress", &args, Some("refold"), None)
+            .await;
+        assert_eq!(result.1, Some("applied"), "{}", result.0);
+        assert!(result.0.contains("b1"), "{}", result.0);
+        drop(store);
+        let store = Store::with_dir(dir.clone()).await;
+        assert_eq!(
+            store
+                .dispatch("s", 272_000, "compress", &args, Some("refold"), None)
+                .await,
+            result
+        );
+        let f = store.pi_footer("s").await.unwrap();
+        assert_eq!(
+            (f.compressed, f.decompressed, f.tokens),
+            (2, 0, folded.tokens)
+        );
+        assert_eq!(f.tiers, [1, 0, 0]);
+        let bytes = store
+            .pi_turn(turn("refolded", 272_000))
+            .await
+            .unwrap()
+            .unwrap();
+        let view: Value = serde_json::from_slice(&bytes).unwrap();
+        let carrier = view["view"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["id"] == "acp_summary_b1")
+            .unwrap();
+        let body = carrier["text"].as_str().unwrap();
+        assert!(body.contains("config") && body.ends_with(shorter), "{body}");
+        let (raw, ..) = store
+            .tool(
+                "s",
+                272_000,
+                "retrieve_raw",
+                &json!({"block":"b1", "limit":64}),
+            )
+            .await;
+        assert!(raw.contains("Config details"), "{raw}");
         drop(store);
         fs::remove_dir_all(dir).unwrap();
     }

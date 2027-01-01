@@ -63,7 +63,7 @@ fn decode_page<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Result<Vec<T>> {
     }
 }
 
-// Coverage and summary are immutable. A turn only changes these five fields.
+// Ordinary turns only change these five fields. Refolding also rewrites BLOCK.
 type Flags = (bool, bool, bool, u32, Generation);
 fn flags(b: &Block) -> Flags {
     (
@@ -232,6 +232,9 @@ impl History {
                 self.blocks.push(f);
             } else if self.blocks[i] != f {
                 folds_changed |= self.blocks[i].0 != f.0;
+                if self.blocks[i].2 && !block.restored_inline && block.active {
+                    put(&mut self.pending, BLOCK, i as u64, block)?;
+                }
                 put(&mut self.pending, FLAGS, i as u64, &f)?;
                 self.blocks[i] = f;
             }
@@ -282,7 +285,8 @@ impl Entry {
 
     pub(super) fn invalidate_edited_blocks(&mut self, messages: &[Message]) {
         self.pi_rewrite_before = 0;
-        if self.session.state().active_blocks().next().is_none() || self.history.rows.is_empty() {
+        let live = |b: &Block| b.active || b.restored_inline;
+        if self.history.rows.is_empty() || !self.session.state().blocks.iter().any(live) {
             return;
         }
         let changed: HashSet<_> = self
@@ -297,9 +301,10 @@ impl Entry {
             self.pi_rewrite_before = self.session.state().refs.cursor_hint();
         }
         let state = self.session.state_mut();
-        for block in state.blocks.iter_mut().filter(|b| b.active) {
+        for block in state.blocks.iter_mut().filter(|b| live(b)) {
             if block.effective.iter().any(|id| changed.contains(id.base())) {
                 block.active = false;
+                block.restored_inline = false;
             }
         }
         state

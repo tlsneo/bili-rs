@@ -636,15 +636,34 @@ impl Entry {
         self.pi_aliases.get(&r).copied().unwrap_or(r)
     }
 
-    fn credit_fold(&mut self, applied: &billion_context::Applied) {
-        if !applied.blocks.is_empty() {
-            self.compress_failures.clear();
-            self.breaker.folded(&self.session, applied);
+    fn credit_fold(&mut self, applied: &billion_context::Applied, reason: Option<&str>) {
+        if applied.blocks.is_empty() {
+            return;
         }
-        if self.protocol == "pi" {
-            self.pi_fold_credit = self
-                .pi_fold_credit
-                .saturating_add(applied.tokens_compressed);
+        self.compress_failures.clear();
+        self.breaker.folded(&self.session, applied);
+        for &id in &applied.blocks {
+            let Some(block) = self.session.block(id) else {
+                continue;
+            };
+            let source = applied.source_tokens(block);
+            if self.protocol == "pi" {
+                self.pi_fold_credit = self.pi_fold_credit.saturating_add(source);
+            }
+            self.fold_events.push(FoldEvent {
+                at_requests: self.requests,
+                s: u64::from(source),
+                sigma: estimate_summary_tokens(&block.summary),
+                block: id.to_string(),
+                change_ref: match block.span {
+                    Some((Boundary::Message(r), _)) => Some(r.index()),
+                    _ => None,
+                },
+                reason: reason.map(str::to_owned),
+            });
+        }
+        if self.fold_events.len() > 512 {
+            self.fold_events.drain(..self.fold_events.len() - 512);
         }
     }
 
@@ -1800,29 +1819,8 @@ impl Store {
                 // The host, not a tool call, asked for this fold.
                 call_id: None,
             });
-            entry.credit_fold(&applied);
-            let at_requests = entry.requests;
             let reason = format!("auto:{}", plan.reason);
-            for block_id in &applied.blocks {
-                if let Some(block) = entry.session.block(*block_id) {
-                    let change_ref = block.span.and_then(|(start, _)| match start {
-                        Boundary::Message(reference) => Some(reference.index()),
-                        Boundary::Block(_) => None,
-                    });
-                    entry.fold_events.push(FoldEvent {
-                        at_requests,
-                        s: block.compressed_tokens as u64,
-                        sigma: estimate_summary_tokens(&block.summary),
-                        block: block.id.to_string(),
-                        change_ref,
-                        reason: Some(reason.clone()),
-                    });
-                }
-            }
-            if entry.fold_events.len() > 512 {
-                let excess = entry.fold_events.len() - 512;
-                entry.fold_events.drain(0..excess);
-            }
+            entry.credit_fold(&applied, Some(&reason));
             archive_fold_spans(artifacts.as_ref(), entry, key, &applied.blocks);
             entry.metrics.fallback_applied_blocks += applied.blocks.len() as u64;
             entry.metrics.fold_applied += applied.blocks.len() as u64;
@@ -2088,24 +2086,7 @@ impl Store {
                 call_id: None,
             });
             entry.fold_in_flight = false;
-            entry.credit_fold(&applied);
-            let at_requests = entry.requests;
-            for block_id in &applied.blocks {
-                if let Some(block) = entry.session.block(*block_id) {
-                    entry.fold_events.push(FoldEvent {
-                        at_requests,
-                        s: block.compressed_tokens as u64,
-                        sigma: estimate_summary_tokens(&block.summary),
-                        block: block.id.to_string(),
-                        change_ref: None,
-                        reason: Some("speculative:t2".to_string()),
-                    });
-                }
-            }
-            if entry.fold_events.len() > 512 {
-                let excess = entry.fold_events.len() - 512;
-                entry.fold_events.drain(0..excess);
-            }
+            entry.credit_fold(&applied, Some("speculative:t2"));
             entry.metrics.fold_applied += applied.blocks.len() as u64;
             if applied.blocks.is_empty() {
                 entry.metrics.fold_refused += 1;
@@ -2406,33 +2387,12 @@ impl Store {
                             },
                             max_summary,
                         );
-                        entry.credit_fold(&applied);
+                        entry.credit_fold(&applied, None);
                         if let Some(journal) = entry.fold_journal.last_mut() {
                             journal.phase = "applied".to_string();
                             journal.blocks =
                                 applied.blocks.iter().map(ToString::to_string).collect();
                             journal.at = now;
-                        }
-                        let at_requests = entry.requests;
-                        for block_id in &applied.blocks {
-                            if let Some(block) = entry.session.block(*block_id) {
-                                let change_ref = block.span.and_then(|(start, _)| match start {
-                                    Boundary::Message(reference) => Some(reference.index()),
-                                    Boundary::Block(_) => None,
-                                });
-                                entry.fold_events.push(FoldEvent {
-                                    at_requests,
-                                    s: block.compressed_tokens as u64,
-                                    sigma: estimate_summary_tokens(&block.summary),
-                                    block: block.id.to_string(),
-                                    change_ref,
-                                    reason: None,
-                                });
-                            }
-                        }
-                        if entry.fold_events.len() > 512 {
-                            let excess = entry.fold_events.len() - 512;
-                            entry.fold_events.drain(0..excess);
                         }
                         // P2: keep the raw span addressable before the projection
                         // forgets it; the model-visible record stays the summary.
@@ -4042,10 +4002,19 @@ fn normalized_spec_key(ranges: &[RequestedRange]) -> String {
 }
 
 fn message_range_chars(entry: &Entry, ranges: &[RequestedRange]) -> Option<usize> {
-    let refs = &entry.session.state().refs;
+    let state = entry.session.state();
+    let restored = state.restored_ids();
     let mut total = 0usize;
     for range in ranges {
         let (Boundary::Message(start), Boundary::Message(end)) = (&range.start, &range.end) else {
+            if [range.start, range.end].iter().all(|b| match *b {
+                Boundary::Block(id) => state.block(id).is_some_and(|b| b.restored_inline),
+                Boundary::Message(r) => {
+                    state.refs.raw_of(r).is_some_and(|id| restored.contains(id))
+                }
+            }) {
+                continue;
+            }
             return None;
         };
         if entry.session.already_folded(range) {
@@ -4056,7 +4025,11 @@ fn message_range_chars(entry: &Entry, ranges: &[RequestedRange]) -> Option<usize
             continue;
         };
         for message in span {
-            if message.summary_of_block.is_none() && refs.ref_of(&message.id).is_some() {
+            // Restored originals are not fresh input for the batch minimum (#398).
+            if message.summary_of_block.is_none()
+                && !restored.contains(&message.id)
+                && state.refs.ref_of(&message.id).is_some()
+            {
                 total += entry.session.visible_bytes(message);
             }
         }

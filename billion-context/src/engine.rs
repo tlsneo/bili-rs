@@ -116,6 +116,11 @@ impl Engine {
             applied = Some(match applied.take() {
                 Some(previous) => Applied {
                     blocks: [previous.blocks, outcome.blocks].concat(),
+                    refolded: previous
+                        .refolded
+                        .into_iter()
+                        .chain(outcome.refolded)
+                        .collect(),
                     errors: [previous.errors, outcome.errors].concat(),
                     warnings: [previous.warnings, outcome.warnings].concat(),
                     tokens_compressed: previous

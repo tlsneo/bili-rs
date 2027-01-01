@@ -18,6 +18,8 @@ use crate::pipeline::{
 };
 use crate::state::{Block, Generation, NudgeState, State, Tier};
 
+mod refold;
+
 // ---------------------------------------------------------------------------
 // Turn
 // ---------------------------------------------------------------------------
@@ -106,6 +108,8 @@ pub struct CompressRequest {
 #[derive(Debug, Default)]
 pub struct Applied {
     pub blocks: Vec<BlockId>,
+    /// Replaced summary tokens, not the cost of the originals already counted once.
+    pub refolded: HashMap<BlockId, u32>,
     pub errors: Vec<RangeError>,
     pub warnings: Vec<String>,
     pub tokens_compressed: u32,
@@ -116,6 +120,13 @@ pub struct Applied {
 impl Applied {
     pub fn is_ok(&self) -> bool {
         self.errors.is_empty()
+    }
+
+    pub fn source_tokens(&self, block: &Block) -> u32 {
+        self.refolded
+            .get(&block.id)
+            .copied()
+            .unwrap_or(block.compressed_tokens)
     }
 }
 
@@ -196,13 +207,14 @@ pub struct Session {
     reconcile: bool,
 }
 
-// Later ranges need to see earlier folds. Only stage block membership and ID allocation.
+// Later ranges see earlier folds. Keep the originals for in-place rewrites until commit.
 struct FoldBatch {
     first_new: usize,
     next_block: u32,
     next_run: u32,
     owners: Option<HashMap<String, BlockId>>,
     retired: Vec<usize>,
+    refolds: Vec<(usize, Block)>,
     applied: Applied,
 }
 
@@ -211,7 +223,7 @@ impl FoldBatch {
         let state = &session.state;
         let estimator = &session.estimator;
         let created = &state.blocks[self.first_new..];
-        if created.is_empty() {
+        if self.applied.blocks.is_empty() {
             return None;
         }
         let lost = self.lost_coverage(state);
@@ -229,6 +241,10 @@ impl FoldBatch {
             .iter()
             .map(|b| i64::from(b.compressed_tokens) - i64::from(estimator.count(&b.summary)))
             .sum();
+        for (i, old) in &self.refolds {
+            saved += i64::from(self.applied.refolded[&old.id])
+                - i64::from(estimator.count(&state.blocks[*i].summary));
+        }
         if saved > 0 && session.view == ViewMode::Send {
             // The model sees a carrier, including its topic, not just the summary body.
             let overhead = |b: &Block| {
@@ -241,6 +257,9 @@ impl FoldBatch {
                 .map(|&i| overhead(&state.blocks[i]))
                 .sum::<i64>();
             saved -= created.iter().filter(|b| b.active).map(overhead).sum::<i64>();
+            for (i, old) in &self.refolds {
+                saved += overhead(old) - overhead(&state.blocks[*i]);
+            }
             if saved <= 0 && session.fold_input.render != RenderStrategy::None {
                 saved += session.removed_text_tags(created);
             }
@@ -672,10 +691,13 @@ impl Session {
                 let Ok(plan) = view.fold_plan(&range) else {
                     continue;
                 };
-                if !plan.absorb.is_empty() {
+                let mut ids: HashSet<_> = plan.direct.iter().collect();
+                if plan.absorb.iter().any(|&i| self.state.blocks[i].active) {
                     continue;
                 }
-                let ids: HashSet<_> = plan.direct.iter().collect();
+                for &i in &plan.absorb {
+                    ids.extend(&self.state.blocks[i].effective);
+                }
                 let source: Vec<_> = messages
                     .iter()
                     .filter(|m| ids.contains(&m.id))
@@ -794,11 +816,16 @@ impl Session {
                 kind,
                 detail,
             };
+            // A blocked refold is a no-op: it must neither fund nor veto a sibling.
+            let Ok(targets) = view.refold(range.start, range.end) else {
+                continue;
+            };
             // A full-log host still presents covered originals as candidates (#5894).
             if let Err((kind, detail)) = view
                 .position(range.start)
                 .and_then(|_| view.position(range.end))
                 && !(self.view == ViewMode::Host && self.already_folded(range))
+                && targets.is_empty()
             {
                 stale.push(error(kind, detail));
                 continue;
@@ -838,6 +865,8 @@ impl Session {
         let next_run = self.state.next_run;
         let mut owners = None;
         let mut retired = Vec::new();
+        let mut refolds = Vec::new();
+        let mut refolded = HashMap::new();
         let mut blocks = Vec::new();
         let mut errors = Vec::new();
         let mut warnings = Vec::new();
@@ -856,7 +885,63 @@ impl Session {
                 });
                 continue;
             }
-            match self.prepare_one(range, req.now, req.call_id.as_deref(), &mut warnings) {
+            let view = FoldView::new(&self.state, &self.fold_input, &self.state.protected_refs);
+            match view.refold(range.start, range.end) {
+                Err(reason) => {
+                    warnings.push(format!(
+                        "Skipped {}..{}: {reason}; do not resend this range as-is.",
+                        range.start, range.end
+                    ));
+                    continue;
+                }
+                Ok(targets) if !targets.is_empty() => {
+                    if self.state.next_run == u32::MAX {
+                        errors.push(RangeError {
+                            start: boundary_label(range.start),
+                            end: boundary_label(range.end),
+                            kind: RangeErrorKind::Capacity,
+                            detail: "run id space exhausted".into(),
+                        });
+                        break;
+                    }
+                    if blocks.is_empty() {
+                        owners = self.state.owners.take();
+                    }
+                    let run = self.state.allocate_run();
+                    for i in targets {
+                        let block = &mut self.state.blocks[i];
+                        refolds.push((i, block.clone()));
+                        refolded.insert(block.id, self.estimator.count(&block.summary));
+                        block.summary = refold::summary(&block.summary, &range.summary);
+                        if let Some(topic) = &range.topic {
+                            block.topic = Some(topic.clone());
+                        }
+                        block.run = run;
+                        block.compress_call_id.clone_from(&req.call_id);
+                        block.active = true;
+                        block.restored_inline = false;
+                        blocks.push(block.id);
+                    }
+                    continue;
+                }
+                Ok(_) => {}
+            }
+            let plan = view.fold_plan(range);
+            if let Ok(plan) = &plan
+                && plan
+                    .absorb
+                    .iter()
+                    .any(|i| refolded.contains_key(&self.state.blocks[*i].id))
+            {
+                warnings.push(format!(
+                    "Skipped {}..{}: overlaps an earlier refold in this batch.",
+                    range.start, range.end
+                ));
+                continue;
+            }
+            match plan.and_then(|plan| {
+                self.prepare_one(plan, range, req.now, req.call_id.as_deref(), &mut warnings)
+            }) {
                 Ok((block, absorb)) => {
                     if blocks.is_empty() {
                         owners = self.state.owners.take();
@@ -898,9 +983,11 @@ impl Session {
             next_run,
             owners,
             retired,
+            refolds,
             applied: Applied {
                 partial: !blocks.is_empty() && !errors.is_empty(),
                 blocks,
+                refolded,
                 errors,
                 warnings,
                 tokens_compressed,
@@ -924,7 +1011,11 @@ impl Session {
         } else if let Some((kind, detail)) = batch.rejection(self) {
             batch.applied.errors = created
                 .iter()
-                .filter_map(|b| b.span)
+                .chain(batch.refolds.iter().map(|(_, b)| b))
+                .map(|b| {
+                    b.span
+                        .unwrap_or((Boundary::Block(b.id), Boundary::Block(b.id)))
+                })
                 .map(|(start, end)| RangeError {
                     start: boundary_label(start),
                     end: boundary_label(end),
@@ -937,12 +1028,16 @@ impl Session {
             false
         };
         if rollback {
-            if created.is_empty() {
+            if batch.applied.blocks.is_empty() {
                 return batch.applied;
             }
             self.state.blocks.truncate(batch.first_new);
             for i in batch.retired {
-                self.state.blocks[i].active = true;
+                let block = &mut self.state.blocks[i];
+                block.active = !block.restored_inline;
+            }
+            for (i, old) in batch.refolds {
+                self.state.blocks[i] = old;
             }
             self.state.next_block = batch.next_block;
             self.state.next_run = batch.next_run;
@@ -952,9 +1047,14 @@ impl Session {
                 ..Applied::default()
             };
         }
-        if !created.is_empty() {
+        if !batch.applied.blocks.is_empty() {
+            let touched = || {
+                created
+                    .iter()
+                    .chain(batch.refolds.iter().map(|(i, _)| &self.state.blocks[*i]))
+            };
             // Don't index a fingerprint until the entire fold has passed validation.
-            for id in created.iter().flat_map(|b| &b.direct) {
+            for id in touched().flat_map(|b| &b.direct) {
                 if let Some(fingerprint) = self.last_view.get(id) {
                     self.state.content_index.insert(*fingerprint, id.clone());
                 }
@@ -962,13 +1062,12 @@ impl Session {
             // A fold just invalidated the cache from the lowest ref it touched, so
             // stranded compress exchanges at or after that point can be swept for
             // free — this is the only moment removal does not cost a prefix.
-            self.state.pending_orphan_sweep_min_ref = created
-                .iter()
+            self.state.pending_orphan_sweep_min_ref = touched()
                 .flat_map(|block| &block.effective)
                 .filter_map(|id| self.state.refs.ref_of(id).map(MsgRef::index))
                 .chain(self.state.pending_orphan_sweep_min_ref)
                 .min();
-            self.state.stats.compression_count += created.len() as u64;
+            self.state.stats.compression_count += batch.applied.blocks.len() as u64;
             self.state.stats.tokens_compressed += batch.applied.tokens_compressed as u64;
             // A fold that landed resets the nudge cadence: the next reminder
             // should be measured from the new, smaller baseline.
@@ -978,15 +1077,17 @@ impl Session {
             self.state.nudge.terminal_streak = 0;
             // Other previews still occupy the prompt. Clearing them would re-inflate the next turn.
             if !self.state.nudge.truncate_latch.is_empty() {
-                let folded: HashSet<_> = created
-                    .iter()
-                    .flat_map(|b| &b.direct)
+                let folded: HashSet<_> = touched()
+                    .flat_map(|b| &b.effective)
                     .filter_map(|id| self.state.refs.ref_of(id))
                     .collect();
                 self.state
                     .nudge
                     .truncate_latch
                     .retain(|l| !folded.contains(&l.r));
+            }
+            for i in batch.retired {
+                self.state.blocks[i].restored_inline = false;
             }
         }
 
@@ -1055,6 +1156,7 @@ pub(crate) struct FoldView<'a> {
     protected: &'a HashSet<MsgRef>,
     foldable: Vec<bool>,
     raw: HashMap<&'a MessageId, usize>,
+    restored: HashSet<&'a MessageId>,
     summaries: HashMap<BlockId, usize>,
     anchors: HashMap<BlockId, usize>,
     covered: HashSet<usize>,
@@ -1153,6 +1255,7 @@ impl<'a> FoldView<'a> {
             protected,
             foldable,
             raw,
+            restored: state.restored_ids(),
             summaries,
             anchors,
             covered,
@@ -1161,8 +1264,8 @@ impl<'a> FoldView<'a> {
     }
 
     pub(crate) fn can_fold(&self, range: &Range) -> bool {
-        self.project(Boundary::Message(range.start), Boundary::Message(range.end))
-            .is_ok()
+        let (start, end) = (Boundary::Message(range.start), Boundary::Message(range.end));
+        self.project(start, end).is_ok() && self.refold(start, end).is_ok()
     }
 
     fn position(&self, boundary: Boundary) -> Result<usize, (RangeErrorKind, String)> {
@@ -1315,12 +1418,16 @@ impl<'a> FoldView<'a> {
             let Ok(plan) = self.fold_plan(&range) else {
                 continue;
             };
-            let absorbed: HashSet<_> = plan
-                .absorb
-                .iter()
-                .map(|&i| self.state.blocks[i].id)
-                .collect();
-            let direct: HashSet<_> = plan.direct.iter().collect();
+            let mut absorbed = HashSet::new();
+            let mut direct: HashSet<_> = plan.direct.iter().collect();
+            for i in plan.absorb {
+                let block = &self.state.blocks[i];
+                if block.active {
+                    absorbed.insert(block.id);
+                } else {
+                    direct.extend(&block.effective);
+                }
+            }
             let source: Vec<_> = messages
                 .iter()
                 .filter(|m| match m.summary_of_block {
@@ -1360,6 +1467,26 @@ impl<'a> FoldView<'a> {
             {
                 nested.push(i);
             }
+        }
+        // #400: a merge or fresh tail consumes a restored sibling, not its raw work again.
+        if !self.restored.is_empty()
+            && direct.iter().any(|id| self.restored.contains(id))
+            && (!plain || direct.iter().any(|id| !self.restored.contains(id)))
+        {
+            let selected: HashSet<_> = direct.iter().collect();
+            for (i, block) in self.state.blocks.iter().enumerate() {
+                if block.restored_inline && block.effective.iter().any(|id| selected.contains(id)) {
+                    if !block.effective.iter().all(|id| selected.contains(id)) {
+                        return Err((
+                            RangeErrorKind::ProtectedZone,
+                            format!("partially covered {}", block.id),
+                        ));
+                    }
+                    nested.push(i);
+                }
+            }
+            nested.sort_unstable();
+            direct.retain(|id| !self.restored.contains(id));
         }
         // Message refs can absorb visible T1 siblings but only explicit block refs promote.
         let (target, tier) = if plain {
@@ -1454,6 +1581,7 @@ struct ProjectedSpan {
 impl Session {
     fn prepare_one(
         &mut self,
+        plan: FoldPlan,
         range: &RequestedRange,
         now: Timestamp,
         call_id: Option<&str>,
@@ -1466,8 +1594,7 @@ impl Session {
             keep,
             extended,
             mut span,
-        } = FoldView::new(&self.state, &self.fold_input, &self.state.protected_refs)
-            .fold_plan(range)?;
+        } = plan;
 
         let mut tokens = direct
             .iter()
@@ -1516,10 +1643,10 @@ impl Session {
                 .collect::<Vec<_>>()
                 .join(", ");
             warnings.push(format!(
-                "Auto-split at tier or tool-turn boundary: {kept} inside {}..{} stayed active and was not re-covered.",
+                "Auto-split at tier or tool-turn boundary: {kept} inside {}..{} stayed visible and was not re-covered.",
                 range.start, range.end
             ));
-            if let Some((first, last)) = self.coverage_bounds(&effective) {
+            if let Some((first, last)) = self.state.refs.coverage_bounds(&effective) {
                 span = (Boundary::Message(first), Boundary::Message(last));
             }
         }
@@ -1632,12 +1759,6 @@ impl FoldView<'_> {
 }
 
 impl Session {
-    fn coverage_bounds(&self, ids: &[MessageId]) -> Option<(MsgRef, MsgRef)> {
-        let mut refs = ids.iter().filter_map(|id| self.state.refs.ref_of(id));
-        let first = refs.next()?;
-        Some(refs.fold((first, first), |(lo, hi), r| (lo.min(r), hi.max(r))))
-    }
-
     /// The outermost original refs. A distillation may have holes owned by other tiers.
     pub fn message_span_of(
         &self,
@@ -1649,12 +1770,15 @@ impl Session {
                 format!("{block} is not a known block"),
             )
         })?;
-        self.coverage_bounds(&found.effective).ok_or_else(|| {
-            (
-                RangeErrorKind::UnknownRef,
-                format!("{block} has no ref span to expand"),
-            )
-        })
+        self.state
+            .refs
+            .coverage_bounds(&found.effective)
+            .ok_or_else(|| {
+                (
+                    RangeErrorKind::UnknownRef,
+                    format!("{block} has no ref span to expand"),
+                )
+            })
     }
 
     // -- retrieval ---------------------------------------------------------
@@ -1674,7 +1798,7 @@ impl Session {
                     tier: block.tier,
                     topic: block.topic.clone(),
                     summary: block.summary.clone(),
-                    span: self.coverage_bounds(&block.effective),
+                    span: self.state.refs.coverage_bounds(&block.effective),
                 });
             }
         }
@@ -2061,12 +2185,15 @@ mod tests {
             Boundary::Message(offer.end),
         );
         assert!(applied.is_ok(), "{applied:?}");
-        assert_eq!(
-            s.block(applied.blocks[0]).unwrap().effective,
-            [msgs[2].id.clone(), msgs[4].id.clone()]
-        );
+        // The restored T2 at m3 stays visible; neither it nor the intervening m4 belongs to T1.
+        let tail = s.block(applied.blocks[0]).unwrap();
+        assert_eq!(tail.effective, [msgs[4].id.clone()]);
+        assert_eq!(tail.span, Some((m(5), m(5))));
+        assert!(s.block(kept).unwrap().restored_inline);
         assert_eq!(s.retrieve(&[MsgRef::new(4).unwrap()])[0].block, owner);
-        turn(&mut s);
+        let visible = turn(&mut s);
+        assert!(visible.messages.iter().any(|msg| msg.id == msgs[2].id));
+        assert!(!visible.messages.iter().any(|msg| msg.id == msgs[4].id));
         let repeated = fold(&mut s, m(3), m(5));
         assert!(repeated.is_ok() && repeated.blocks.is_empty());
         assert_eq!(repeated.tokens_compressed, 0);
@@ -2655,6 +2782,171 @@ mod tests {
             now: 3,
         });
         assert_eq!(turn.messages.len(), 6);
+    }
+
+    #[test]
+    fn refold_restored_blocks_in_place_or_leave_the_whole_batch_untouched() {
+        let mut s = session();
+        let msgs = conversation(14, 2_000);
+        let turn = |s: &mut Session| {
+            s.process_turn(TurnInput {
+                messages: &msgs,
+                token_count: 500,
+                render: RenderStrategy::None,
+                now: 1,
+            })
+        };
+        let m = |i| Boundary::Message(MsgRef::new(i).unwrap());
+        let range = |start, end, n| RequestedRange {
+            start,
+            end,
+            topic: None,
+            summary: "x".repeat(n),
+        };
+        let request = |ranges| CompressRequest {
+            ranges,
+            now: 2,
+            call_id: None,
+        };
+        turn(&mut s);
+        let first = s.apply_compression(request(vec![
+            range(m(2), m(3), 500),
+            range(m(4), m(5), 400),
+        ]));
+        let [one, two] = first.blocks[..] else {
+            panic!("{first:?}")
+        };
+        let b = Boundary::Block(one);
+        let top = s.apply_compression(request(vec![range(b, b, 300)])).blocks[0];
+        turn(&mut s);
+        s.decompress(&[top]);
+        let both = range(m(2), m(5), 100);
+        let blocked = s.apply_compression(request(vec![both.clone()]));
+        assert!(blocked.blocks.is_empty() && blocked.warnings.join(" ").contains("blocked by b2"));
+        s.decompress(&[two]);
+        let hidden = s.fork().apply_compression(request(vec![both.clone()]));
+        assert_eq!(hidden.blocks, [two, top]);
+        turn(&mut s);
+        let before = s.state.clone();
+        let partial = s.apply_compression(request(vec![range(m(2), m(2), 100)]));
+        assert!(partial.blocks.is_empty() && partial.is_ok(), "{partial:?}");
+        assert!(partial.warnings.join(" ").contains("partially covered b3"));
+        let fresh = range(m(6), m(6), 100);
+        let skipped = s
+            .fork()
+            .apply_compression(request(vec![range(m(2), m(2), 0), fresh.clone()]));
+        assert_eq!(skipped.blocks, [BlockId::new(4).unwrap()], "{skipped:?}");
+        let mut named = s.fork();
+        let top_ref = Boundary::Block(top);
+        let mut by_id = range(top_ref, top_ref, 100);
+        by_id.topic = Some("revised".into());
+        let marker = "MEDIA REFS (verbatim re-access handles — preserve when distilling):";
+        named.state.blocks[2]
+            .summary
+            .push_str(&format!("\n\n{marker}\n- file:original"));
+        by_id
+            .summary
+            .push_str(&format!("\n\n{marker}\n- file:wrong"));
+        let result = named.apply_compression(request(vec![by_id]));
+        assert_eq!(result.blocks, [top], "{result:?}");
+        let updated = named.block(top).unwrap();
+        assert_eq!(updated.topic.as_deref(), Some("revised"));
+        assert_eq!(
+            updated.summary,
+            format!("{}\n\n{marker}\n- file:original", "x".repeat(100))
+        );
+        for rejected in [
+            vec![range(m(2), m(5), 350)],
+            vec![range(m(2), m(6), 2_500)],
+            vec![range(m(2), m(5), 2_000), fresh.clone()],
+            vec![fresh.clone(), range(m(2), m(5), 0)],
+        ] {
+            let result = s.apply_compression(request(rejected));
+            assert!(!result.is_ok() && result.blocks.is_empty(), "{result:?}");
+            assert_eq!(s.state.next_block, before.next_block);
+            assert_eq!(s.state.next_run, before.next_run);
+            assert_eq!(s.state.owners, before.owners);
+            assert_eq!(s.status().compression_count, before.stats.compression_count);
+            for i in [1, 2] {
+                let block = &s.state.blocks[i];
+                assert!(block.restored_inline && !block.active);
+                assert_eq!(block.summary, before.blocks[i].summary);
+            }
+        }
+        let mut mixed = s.fork();
+        let new = mixed.apply_compression(request(vec![range(m(2), m(6), 100)]));
+        assert_eq!(new.blocks, [BlockId::new(4).unwrap()]);
+        let joined = mixed.block(new.blocks[0]).unwrap();
+        assert_eq!(joined.direct, [msgs[5].id.clone()]);
+        assert_eq!(joined.direct_blocks, [two]);
+        assert_eq!(joined.compressed_tokens, 2_001 + 400);
+        assert!(!mixed.block(two).unwrap().restored_inline);
+        assert_eq!(mixed.block(top).unwrap().summary.len(), 300);
+        assert!(
+            mixed.block(top).unwrap().restored_inline,
+            "T2 must not be demoted into T1"
+        );
+        let landed = s.apply_compression(request(vec![both, fresh]));
+        assert_eq!(landed.blocks, [two, top, BlockId::new(4).unwrap()]);
+        assert_eq!(landed.tokens_compressed, 2_001);
+        assert_eq!(s.state.next_block, 5);
+        assert_eq!(s.block(one).unwrap().summary.len(), 500);
+        assert_eq!(s.block(top).unwrap().tier, Tier::T2);
+        for i in [1, 2] {
+            let block = &s.state.blocks[i];
+            assert!(block.active && !block.restored_inline);
+            assert_eq!(block.summary.len(), 100);
+            assert_ne!(block.run, before.blocks[i].run);
+            assert_eq!(block.effective, before.blocks[i].effective);
+            assert_eq!(block.direct_blocks, before.blocks[i].direct_blocks);
+            assert_eq!(block.compressed_tokens, before.blocks[i].compressed_tokens);
+        }
+    }
+
+    #[test]
+    fn explicit_merge_counts_a_restored_sibling_once() {
+        let mut s = session();
+        let messages = conversation(10, 2_000);
+        let turn = |s: &mut Session| {
+            s.process_turn(TurnInput {
+                messages: &messages,
+                token_count: 500,
+                render: RenderStrategy::None,
+                now: 1,
+            })
+        };
+        let range = |start, end| RequestedRange {
+            start,
+            end,
+            topic: None,
+            summary: "x".repeat(100),
+        };
+        turn(&mut s);
+        let parts = s.apply_compression(CompressRequest {
+            ranges: (2..=4)
+                .map(|n| {
+                    let m = Boundary::Message(MsgRef::new(n).unwrap());
+                    range(m, m)
+                })
+                .collect(),
+            now: 2,
+            call_id: None,
+        });
+        let [a, b, c] = parts.blocks[..] else {
+            panic!("{parts:?}")
+        };
+        s.decompress(&[b]);
+        turn(&mut s);
+        let merged = s.apply_compression(CompressRequest {
+            ranges: vec![range(Boundary::Block(a), Boundary::Block(c))],
+            now: 3,
+            call_id: None,
+        });
+        assert_eq!(merged.tokens_compressed, 300);
+        let parent = s.block(merged.blocks[0]).unwrap();
+        assert!(parent.direct.is_empty());
+        assert_eq!(parent.direct_blocks, [a, b, c]);
+        assert!(!s.block(b).unwrap().restored_inline);
     }
 
     #[test]

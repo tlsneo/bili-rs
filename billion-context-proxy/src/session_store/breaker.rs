@@ -64,16 +64,16 @@ impl Breaker {
         if self.failures == 0 {
             return;
         }
-        // The kernel appends one block per accepted range. Count the final summaries, including carried user turns.
-        let summaries = session
-            .state()
+        let saved: i64 = applied
             .blocks
             .iter()
-            .rev()
-            .take(applied.blocks.len())
-            .map(|block| crate::prune::estimate_tokens(&block.summary))
-            .fold(0u32, u32::saturating_add);
-        if applied.tokens_compressed.saturating_sub(summaries) >= 500 {
+            .filter_map(|&id| session.block(id))
+            .map(|block| {
+                i64::from(applied.source_tokens(block))
+                    - i64::from(crate::prune::estimate_tokens(&block.summary))
+            })
+            .sum();
+        if saved >= 500 {
             *self = Self::default();
         }
     }

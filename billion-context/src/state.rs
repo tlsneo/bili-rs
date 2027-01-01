@@ -95,6 +95,12 @@ impl RefMap {
         self.by_ref.get(&r)
     }
 
+    pub(crate) fn coverage_bounds(&self, ids: &[MessageId]) -> Option<(MsgRef, MsgRef)> {
+        let mut refs = ids.iter().filter_map(|id| self.ref_of(id));
+        let first = refs.next()?;
+        Some(refs.fold((first, first), |(lo, hi), r| (lo.min(r), hi.max(r))))
+    }
+
     pub fn is_blocked(&self, id: &MessageId) -> bool {
         matches!(self.by_raw.get(id), Some(RefEntry::Blocked))
     }
@@ -258,6 +264,14 @@ impl State {
 
     pub fn active_blocks(&self) -> impl Iterator<Item = &Block> {
         self.blocks.iter().filter(|b| b.active)
+    }
+
+    pub fn restored_ids(&self) -> HashSet<&MessageId> {
+        self.blocks
+            .iter()
+            .filter(|b| b.restored_inline)
+            .flat_map(|b| &b.effective)
+            .collect()
     }
 
     pub fn covered_ids(&self) -> HashSet<&MessageId> {
